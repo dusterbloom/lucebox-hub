@@ -890,14 +890,8 @@ private:
     //  2) duplicate hip:1 drafter forwards on divergent raw vs rewritten token
     //     streams (session thrash, ~76% Mode-5 wait, 3x slower T2 TTFT),
     //  3) prefix-cache misses and disabled disk caching on rewritten prompts.
-    bool kvflash_mode5_owns_drafter() const {
-        if (backend_.seq_engine() == nullptr) return false;
-        const auto ks = backend_.kvflash_status();
-        return ks.active && ks.mode == 5;
-    }
     bool http_pflash_active() const {
-        return config_.pflash && drafter_tokenizer_ != nullptr &&
-               !kvflash_mode5_owns_drafter();
+        return config_.pflash && drafter_tokenizer_ != nullptr;
     }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
