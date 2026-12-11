@@ -150,12 +150,14 @@ namespace {
 // Device run of the production paged fused kernel on `s` (Q8_0): chunks live in
 // scattered paged blocks (block_size=16 when ct>=16, else ct).
 // Returns the worst relative difference against the CPU reference with the same numerics; -1 on a setup failure.
-double fused_gpu_worst(const FSynth & s, size_t max_partial_bytes, double floor_abs, int * tiles, int impl = 0) {
+double fused_gpu_worst(const FSynth & s, size_t max_partial_bytes,
+                       double floor_abs, int * tiles, int impl = 0,
+                       bool contiguous = false) {
     ggml_backend_t be = ggml_backend_cuda_init(0);
     if (!be) SKIP("no CUDA/HIP device");
     const int L = s.d.n_layers, HK = s.d.n_kv_heads, D = s.d.head_dim, ct = s.ct, C = s.C, nq = (int)s.q.size();
     const int LH = L * s.d.n_q_heads, nblk = D / 32;
-    const int bs = (ct % 16 == 0) ? 16 : ct;
+    const int bs = (!contiguous && ct % 16 == 0) ? 16 : ct;
     const int bpc = ct / bs;
     const int total_phys = C * bpc + 5;
     ggml_init_params ip{ggml_tensor_overhead() * (size_t)(L + 4), nullptr, true};
@@ -203,12 +205,22 @@ double fused_gpu_worst(const FSynth & s, size_t max_partial_bytes, double floor_
     std::vector<float> om((size_t)nq * C), ot((size_t)nq * C), ox((size_t)nq * C);
     KvFlashFusedTiming tm;
     std::string err;
-    const bool ok = kvflash_fused_run_paged(
-        ws, g, pk, q8.data(), qd.data(), qsum.data(),
-        max_partial_bytes, om.data(), ot.data(), ox.data(), &tm, &err);
+    bool ok;
+    if (contiguous) {
+        KvFlashFusedK k;
+        k.pool = pk.pool;
+        k.pool_nb2 = pk.pool_nb2;
+        k.src.assign(pk.chunk_blocks.begin(), pk.chunk_blocks.end());
+        ok = kvflash_fused_run(ws, g, k, q8.data(), qd.data(),
+            max_partial_bytes, om.data(), ot.data(), ox.data(), &tm, &err);
+    } else {
+        ok = kvflash_fused_run_paged(
+            ws, g, pk, q8.data(), qd.data(), qsum.data(),
+            max_partial_bytes, om.data(), ot.data(), ox.data(), &tm, &err);
+    }
     kvflash_fused_ws_free(ws);
     ggml_backend_buffer_free(buf); ggml_free(ctx); ggml_backend_free(be);
-    if (!ok) { std::fprintf(stderr, "fused paged run failed: %s\n", err.c_str()); return -1; }
+    if (!ok) { std::fprintf(stderr, "fused device run failed: %s\n", err.c_str()); return -1; }
     if (tiles) *tiles = tm.tiles;
     KvFlashFusedPartials parts;
     if (!kvflash_fused_partials_q8_ref(s.keys, s.d, nq, q8.data(), qd.data(), parts)) return -1;
@@ -234,6 +246,15 @@ TEST_CASE(KvflashFusedMassFixture, device_kernel_matches_the_cpu_reference) {
     std::fprintf(stderr, "device vs reference worst %.3g (tiles %d)\n", w, tiles);
     CHECK(w >= 0);
     CHECK(w <= 1e-5);
+}
+
+TEST_CASE(KvflashFusedMassFixture, inkling2_contiguous_scorer_matches_the_cpu_reference) {
+    FSynth s;
+    s.build(GGML_TYPE_Q8_0, 2, 8, 2, 128, 17, 64, 5, 23);
+    const double worst = fused_gpu_worst(s, (size_t)1 << 30, 1e-8, nullptr,
+                                         /*impl=*/0, /*contiguous=*/true);
+    CHECK(worst >= 0);
+    CHECK(worst <= 1e-5);
 }
 
 TEST_CASE(KvflashFusedMassFixture, device_kernel_tiles_the_queries_without_changing_scores) {
