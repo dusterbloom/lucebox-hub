@@ -138,7 +138,8 @@ bool kvflash_k2_quantize_paged_q8(
     KvFlashFusedWs * ws, const std::vector<const uint8_t *> & pool_k, size_t pool_nb2,
     int L, int HK, int D, int ct, int block_size,
     const std::vector<int32_t> & phys_blocks, const std::vector<int32_t> & dst_k2_slots,
-    void * k2_dev, std::string * err = nullptr, bool * out_synced = nullptr);
+    void * k2_dev, std::string * err = nullptr, bool * out_synced = nullptr,
+    void * fence_stream = nullptr);
 
 // Batch-quantize flat host Q8_0 K archives (`host_q8_k[i]` has L*HK*ct*(D/32)*34 bytes,
 // matching `evict_chunks` host layout) into `dst_k2_slots[i]` on GPU using bounded
@@ -157,5 +158,11 @@ bool kvflash_fused_run_paged(
     const int8_t * q8, const float * qd, const float * qsum,
     size_t max_partial_bytes, float * out_mean, float * out_top, float * out_max,
     KvFlashFusedTiming * tm, std::string * err);
+
+// Zero-copy host allocation mapped to integrated UMA worker GPU (e.g. Strix
+// Halo hip:1) via mmap + MADV_NOHUGEPAGE + hipHostRegisterMapped|Portable.
+// Returns nullptr when unavailable (discrete CUDA / single-GPU).
+uint8_t * kvflash_halo_host_alloc(size_t bytes, const uint8_t ** out_halo_dev_ptr);
+void kvflash_halo_host_free(uint8_t * ptr, size_t bytes);
 
 }  // namespace luce::common

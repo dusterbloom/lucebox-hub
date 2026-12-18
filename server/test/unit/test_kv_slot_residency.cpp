@@ -7,11 +7,13 @@
 #include "common/kvflash_think_rewind.h"
 #include "ggml-cpu.h"
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+#include "common/gpu_runtime_compat.h"
 #include "ggml-cuda.h"
 #endif
 
 #include <cmath>
 #include <cstring>
+#include <set>
 #include <vector>
 #include <stdexcept>
 #define TEST_ASSERT(x) do { if (!(x)) throw std::runtime_error(std::string("line ") + std::to_string(__LINE__) + ": " #x); } while (false)
@@ -1404,4 +1406,679 @@ TEST_CASE(KvSlotResidencyFixture, test_host_cap_env_zero_or_garbage_falls_back_t
         TEST_ASSERT(bad);
     }
     TEST_ASSERT(kvflash_host_cap_bytes(nullptr, 0, &bad) == 0);                          // unknown memory: unlimited as before
+}
+
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+TEST_CASE(KvSlotResidencyFixture, test_halo_slab_pool_freelist_reuse_and_snapshot_lifetime) {
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) return;
+
+    constexpr int bpc = 4;
+    constexpr int pool_blocks = 256;
+    constexpr size_t bb = 32768;  // 32 KiB/blk -> 256 KiB/chunk (2 planes x 4 bpc)
+    constexpr size_t chunk_bytes = 2 * (size_t)bpc * bb;
+
+    // Probe whether Halo zero-copy UMA host mapping is supported on this backend
+    // (true on Strix Halo HIP UMA multi-GPU, false on discrete CUDA).
+    const uint8_t * probe_dev = nullptr;
+    uint8_t * probe_host = kvflash_halo_host_alloc(4096, &probe_dev);
+    const bool halo_mapped_supported = (probe_host != nullptr && probe_dev != nullptr);
+    if (probe_host) kvflash_halo_host_free(probe_host, 4096);
+
+    // Direct HaloSlabPool state/reset invariant check.
+    {
+        KvSlotResidency::HaloSlabPool direct_pool;
+        std::shared_ptr<KvSlotResidency::HaloSlabPool::Slab> s;
+        size_t off = 0;
+        uint64_t gen = 0;
+        TEST_ASSERT(!direct_pool.alloc(0, chunk_bytes, s, off, gen));
+        TEST_ASSERT(!direct_pool.alloc(chunk_bytes, 0, s, off, gen));
+        TEST_ASSERT(direct_pool.allocated_bytes->load() == 0);
+        if (halo_mapped_supported) {
+            TEST_ASSERT(direct_pool.alloc(chunk_bytes, 4 * chunk_bytes, s, off, gen));
+            TEST_ASSERT(s != nullptr && s->host_base != nullptr && s->dev_base != nullptr);
+            TEST_ASSERT(direct_pool.allocated_bytes->load() == 4 * chunk_bytes);
+            TEST_ASSERT(direct_pool.free_chunks.size() == 3);
+            const uint64_t prev_gen = direct_pool.generation;
+            direct_pool.reset(chunk_bytes);
+            TEST_ASSERT(direct_pool.generation == prev_gen + 1);
+            TEST_ASSERT(direct_pool.free_chunks.empty());
+            s.reset();
+            TEST_ASSERT(direct_pool.allocated_bytes->load() == 0);
+        } else {
+            TEST_ASSERT(!direct_pool.alloc(chunk_bytes, 4 * chunk_bytes, s, off, gen));
+            TEST_ASSERT(direct_pool.allocated_bytes->load() == 0);
+        }
+    }
+
+    ggml_init_params ip{ggml_tensor_overhead() * 8, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t)(bb * pool_blocks));
+    ggml_tensor * tv = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t)(bb * pool_blocks));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    TEST_ASSERT(buf != nullptr);
+
+    std::vector<uint8_t> k_init(bb * (size_t)pool_blocks);
+    std::vector<uint8_t> v_init(bb * (size_t)pool_blocks);
+    for (size_t i = 0; i < k_init.size(); ++i) {
+        k_init[i] = (uint8_t)((i * 13 + 7) & 0xFFu);
+        v_init[i] = (uint8_t)((i * 29 + 3) & 0xFFu);
+    }
+    ggml_backend_tensor_set(tk, k_init.data(), 0, k_init.size());
+    ggml_backend_tensor_set(tv, v_init.data(), 0, v_init.size());
+
+    std::vector<PagedKvTensor> planes{{tk, 0, bb}, {tv, 0, bb}};
+    PagedKvPool pool(/*physical_block_count=*/pool_blocks, /*max_sequences=*/2, /*block_size=*/16);
+    BatchSlotManager sm(pool, /*max_ctx=*/2048);
+    sm.set_max_resident_tokens(256);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 256;         // 4 resident chunks
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 64;  // 1 chunk
+    cfg.tail_window_chunks = 1;
+    cfg.force_halo_mapped = true;
+    cfg.max_host_bytes = 16 * chunk_bytes;  // mapped_cap = 8 * chunk_bytes (exact fit for 8 evicted chunks)
+
+    auto res = std::make_unique<KvSlotResidency>(pool, be, planes, cfg);
+    std::set<const uint8_t *> first_ptrs;
+    KvSlotResidency::Snapshot snap;
+    std::vector<uint8_t> expected_c1;
+    std::string err;
+
+    // 3 rounds x 8 evictions = 24 cumulative chunk evictions inside an 8-chunk mapped_cap:
+    // proves HaloSlabPool O(1) freelist reuse without exhausting mapped_cap on UMA, and
+    // clean pageable fallback + Snapshot lifetime preservation across both CUDA and HIP.
+    for (int round = 0; round < 3; ++round) {
+        std::vector<int32_t> prompt(768, 10 + round);
+        auto ar = sm.admit((uint64_t)(round + 1), prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+        const int s0 = ar.slot;
+        res->init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64);
+
+        for (int pos = 0; pos < 768; pos += 64) {
+            TEST_ASSERT(res->ensure_capacity(s0, pos, 64, err));
+            TEST_ASSERT(sm.append_prefill(s0, 64).ok);
+            res->on_tokens_written(s0, pos, pos + 64);
+        }
+        for (int c = 1; c <= 8; ++c) {
+            TEST_ASSERT(!res->is_chunk_resident(s0, c));
+            TEST_ASSERT(res->host_chunk_data(s0, c) != nullptr);
+        }
+
+        if (halo_mapped_supported) {
+            TEST_ASSERT(res->count_evicted_halo_chunks(s0) == 8);
+            TEST_ASSERT(res->live_halo_mapped_bytes() == 8 * chunk_bytes);
+            std::vector<const uint8_t *> ptrs;
+            res->collect_evicted_halo_chunks(s0, ptrs);
+            TEST_ASSERT(ptrs.size() == 8);
+            if (round == 0) {
+                first_ptrs.insert(ptrs.begin(), ptrs.end());
+                TEST_ASSERT(first_ptrs.size() == 8);
+            } else {
+                for (const uint8_t * p : ptrs) {
+                    TEST_ASSERT(first_ptrs.count(p) == 1);
+                }
+            }
+        } else {
+            TEST_ASSERT(res->count_evicted_halo_chunks(s0) == 0);
+            TEST_ASSERT(res->live_halo_mapped_bytes() == 0);
+        }
+
+        if (round == 2) {
+            TEST_ASSERT(res->capture_snapshot(s0, 768, snap, err));
+            TEST_ASSERT(snap.valid());
+            TEST_ASSERT(snap.chunks.size() == 12);
+            TEST_ASSERT(snap.chunks[1] != nullptr);
+            if (halo_mapped_supported) {
+                TEST_ASSERT(snap.chunks[1]->halo_slab != nullptr);
+                TEST_ASSERT(snap.chunks[1]->halo_host_ptr != nullptr);
+                TEST_ASSERT(snap.chunks[1]->halo_dev_ptr != nullptr);
+            }
+            expected_c1.assign(snap.chunks[1]->data(), snap.chunks[1]->data() + chunk_bytes);
+        }
+
+        res->clear(s0);
+        sm.retire(s0);
+        if (round < 2 || !halo_mapped_supported) {
+            TEST_ASSERT(res->live_halo_mapped_bytes() == 0);
+        } else {
+            TEST_ASSERT(res->live_halo_mapped_bytes() == 8 * chunk_bytes);
+        }
+    }
+
+    // Snapshot outliving detach_tensors() and ~KvSlotResidency() must keep slab/host memory valid.
+    TEST_ASSERT(res->detach_tensors());
+    res.reset();
+    if (halo_mapped_supported) {
+        TEST_ASSERT(snap.chunks[1]->halo_slab != nullptr);
+    }
+    TEST_ASSERT(std::memcmp(snap.chunks[1]->data(), expected_c1.data(), chunk_bytes) == 0);
+    snap = {};
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(be);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_gpu_paged_transfer_pinned_cached_fence_and_rebind) {
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) return;
+
+    // Part A: Multi-batch (> 16 MiB) kvflash_paged_transfer_gpu with mixed pinned/pageable
+    // host_is_pinned flags, explicit target_dev, and GPU fence_stream (no host sync before call).
+    {
+        constexpr int n_planes = 4;
+        constexpr int bpc = 4;
+        constexpr size_t bb = 65536;  // 64 KiB/blk -> 1 MiB/chunk
+        constexpr int pool_blocks = 128;
+        constexpr int n_chunks = 20;  // 20 MiB -> spans 2 batches across 16 MiB slot
+        constexpr size_t chunk_bytes = (size_t)n_planes * (size_t)bpc * bb;
+
+        ggml_init_params ip{ggml_tensor_overhead() * 8, nullptr, true};
+        ggml_context * ctx = ggml_init(ip);
+        std::vector<ggml_tensor *> tensors;
+        for (int p = 0; p < n_planes; ++p) {
+            tensors.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t)(bb * pool_blocks)));
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        TEST_ASSERT(buf != nullptr);
+
+        std::vector<std::vector<uint8_t>> orig_planes((size_t)n_planes);
+        for (int p = 0; p < n_planes; ++p) {
+            const size_t total = bb * (size_t)pool_blocks;
+            orig_planes[(size_t)p].resize(total);
+            for (size_t i = 0; i < total; ++i) {
+                orig_planes[(size_t)p][i] = (uint8_t)(((p + 3) * 41 + i * 19 + (i >> 9) * 7) & 0xFFu);
+            }
+            ggml_backend_tensor_set_async(be, tensors[(size_t)p], orig_planes[(size_t)p].data(), 0, total);
+        }
+
+        std::vector<uint32_t> phys_d2h((size_t)n_chunks * (size_t)bpc);
+        std::vector<uint32_t> phys_h2d((size_t)n_chunks * (size_t)bpc);
+        for (int c = 0; c < n_chunks; ++c) {
+            for (int b = 0; b < bpc; ++b) {
+                const int idx = c * bpc + b;
+                phys_d2h[(size_t)idx] = (uint32_t)((idx * 5) % 80);
+                phys_h2d[(size_t)idx] = (uint32_t)(24 + ((idx * 3) % 80));
+            }
+        }
+
+        std::vector<KvFlashPlaneDesc> descs;
+        size_t coff = 0;
+        for (int p = 0; p < n_planes; ++p) {
+            descs.push_back({static_cast<uint8_t *>(tensors[(size_t)p]->data), bb, coff});
+            coff += bb * (size_t)bpc;
+        }
+
+        struct PinnedGuard {
+            std::vector<uint8_t *> ptrs;
+            ~PinnedGuard() {
+                for (uint8_t * p : ptrs) {
+                    if (p) (void)cudaFreeHost(p);
+                }
+            }
+        } pinned_guard;
+
+        std::vector<std::vector<uint8_t>> pageable_bufs((size_t)n_chunks);
+        std::vector<uint8_t *> host_ptrs((size_t)n_chunks, nullptr);
+        std::vector<uint8_t> host_is_pinned((size_t)n_chunks, 0);
+        int pinned_count = 0;
+        for (int c = 0; c < n_chunks; ++c) {
+            if (c % 2 == 0) {
+                void * p = nullptr;
+                if (cudaMallocHost(&p, chunk_bytes) == cudaSuccess && p != nullptr) {
+                    uint8_t * up = static_cast<uint8_t *>(p);
+                    pinned_guard.ptrs.push_back(up);
+                    std::memset(up, 0xCCu, chunk_bytes);
+                    host_ptrs[(size_t)c] = up;
+                    host_is_pinned[(size_t)c] = 1;
+                    ++pinned_count;
+                    continue;
+                }
+                (void)cudaGetLastError();
+            }
+            pageable_bufs[(size_t)c].assign(chunk_bytes, 0xCCu);
+            host_ptrs[(size_t)c] = pageable_bufs[(size_t)c].data();
+            host_is_pinned[(size_t)c] = 0;
+        }
+        TEST_ASSERT(pinned_count == n_chunks / 2);
+
+        KvFlashFusedWs * ws = kvflash_fused_ws_new();
+        TEST_ASSERT(ws != nullptr);
+        const int target_dev = ggml_backend_cuda_get_device_id(be);
+        void * fence_stream = ggml_backend_cuda_enter_stream(be);
+        TEST_ASSERT(fence_stream != nullptr);
+
+        bool unsupported = true;
+        bool synced = false;
+        std::string err;
+        // Direct D2H ordered behind async tensor_set_async via fence_stream (no host sync).
+        TEST_ASSERT(kvflash_paged_transfer_gpu(
+            ws, descs, bpc, chunk_bytes, phys_d2h.data(), host_ptrs.data(),
+            n_chunks, /*is_d2h=*/true, &unsupported, &err, &synced,
+            target_dev, fence_stream, host_is_pinned.data()));
+        TEST_ASSERT(!unsupported);
+        TEST_ASSERT(synced);
+
+        for (int c = 0; c < n_chunks; ++c) {
+            size_t off = 0;
+            for (int p = 0; p < n_planes; ++p) {
+                for (int b = 0; b < bpc; ++b) {
+                    const uint32_t pb = phys_d2h[(size_t)c * (size_t)bpc + (size_t)b];
+                    TEST_ASSERT(std::memcmp(
+                        host_ptrs[(size_t)c] + off + (size_t)b * bb,
+                        orig_planes[(size_t)p].data() + (size_t)pb * bb, bb) == 0);
+                }
+                off += bb * (size_t)bpc;
+            }
+        }
+
+        // Async wipe followed immediately by fenced H2D scatter (no host sync between).
+        std::vector<uint8_t> wiped(bb * (size_t)pool_blocks, 0xA5u);
+        for (int p = 0; p < n_planes; ++p) {
+            ggml_backend_tensor_set_async(be, tensors[(size_t)p], wiped.data(), 0, wiped.size());
+        }
+        TEST_ASSERT(kvflash_paged_transfer_gpu(
+            ws, descs, bpc, chunk_bytes, phys_h2d.data(), host_ptrs.data(),
+            n_chunks, /*is_d2h=*/false, &unsupported, &err, &synced,
+            target_dev, fence_stream, host_is_pinned.data()));
+        TEST_ASSERT(!unsupported);
+        TEST_ASSERT(synced);
+
+        std::vector<uint8_t> touched((size_t)pool_blocks, 0);
+        for (uint32_t pb : phys_h2d) touched[pb] = 1;
+        for (int p = 0; p < n_planes; ++p) {
+            std::vector<uint8_t> readback(bb * (size_t)pool_blocks, 0);
+            ggml_backend_tensor_get(tensors[(size_t)p], readback.data(), 0, readback.size());
+            for (int c = 0; c < n_chunks; ++c) {
+                for (int b = 0; b < bpc; ++b) {
+                    const uint32_t src_pb = phys_d2h[(size_t)c * (size_t)bpc + (size_t)b];
+                    const uint32_t dst_pb = phys_h2d[(size_t)c * (size_t)bpc + (size_t)b];
+                    TEST_ASSERT(std::memcmp(
+                        readback.data() + (size_t)dst_pb * bb,
+                        orig_planes[(size_t)p].data() + (size_t)src_pb * bb, bb) == 0);
+                }
+            }
+            for (int pb = 0; pb < pool_blocks; ++pb) {
+                if (touched[(size_t)pb]) continue;
+                for (size_t i = 0; i < bb; ++i) {
+                    TEST_ASSERT(readback[(size_t)pb * bb + i] == 0xA5u);
+                }
+            }
+        }
+
+        kvflash_fused_ws_free(ws);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // Part B: KvSlotResidency::rebind_tensors() invalidates cached KvFlashPlaneDesc &
+    // rebuilds for new device buffers with force_halo_mapped = true.
+    {
+        constexpr int bpc = 4;
+        constexpr int pool_blocks = 96;
+        constexpr size_t bb = 4096;
+
+        ggml_init_params ip{ggml_tensor_overhead() * 12, nullptr, true};
+        ggml_context * ctx1 = ggml_init(ip);
+        ggml_tensor * k1 = ggml_new_tensor_1d(ctx1, GGML_TYPE_I8, (int64_t)(bb * pool_blocks));
+        ggml_tensor * v1 = ggml_new_tensor_1d(ctx1, GGML_TYPE_I8, (int64_t)(bb * pool_blocks));
+        ggml_backend_buffer_t buf1 = ggml_backend_alloc_ctx_tensors(ctx1, be);
+        TEST_ASSERT(buf1 != nullptr);
+
+        std::vector<uint8_t> zeros(bb * (size_t)pool_blocks, 0x11u);
+        ggml_backend_tensor_set(k1, zeros.data(), 0, zeros.size());
+        ggml_backend_tensor_set(v1, zeros.data(), 0, zeros.size());
+
+        PagedKvPool pool(/*physical_block_count=*/pool_blocks, /*max_sequences=*/2, /*block_size=*/16);
+        BatchSlotManager sm(pool, /*max_ctx=*/1024);
+        sm.set_max_resident_tokens(512);
+
+        KvSlotResidency::Config cfg;
+        cfg.per_slot_tokens = 512;
+        cfg.chunk_tokens = 64;
+        cfg.preamble_reserve_tokens = 64;
+        cfg.recall_chunks = 1;
+        cfg.tail_window_chunks = 1;
+        cfg.force_halo_mapped = true;
+
+        KvSlotResidency res(pool, be, {{k1, 0, bb}, {v1, 0, bb}}, cfg);
+        std::string err;
+        {
+            std::vector<int32_t> prompt(640, 1);
+            auto ar = sm.admit(1, prompt, SamplerCfg{});
+            TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+            const int s0 = ar.slot;
+            res.init_slot(s0, sm.slot(s0).handle, 64);
+            TEST_ASSERT(res.ensure_capacity(s0, 0, 512, err));
+            TEST_ASSERT(sm.append_prefill(s0, 512).ok);
+            res.on_tokens_written(s0, 0, 512);
+            TEST_ASSERT(res.ensure_capacity(s0, 512, 128, err));
+            TEST_ASSERT(sm.append_prefill(s0, 128).ok);
+            res.on_tokens_written(s0, 512, 640);
+            TEST_ASSERT(!res.is_chunk_resident(s0, 1));
+            res.clear(s0);
+            sm.retire(s0);
+        }
+
+        // Detach and rebind to completely new device buffers with distinct patterns.
+        TEST_ASSERT(res.detach_tensors());
+        ggml_backend_buffer_free(buf1);
+        ggml_free(ctx1);
+
+        ggml_context * ctx2 = ggml_init(ip);
+        ggml_tensor * k2 = ggml_new_tensor_1d(ctx2, GGML_TYPE_I8, (int64_t)(bb * pool_blocks));
+        ggml_tensor * v2 = ggml_new_tensor_1d(ctx2, GGML_TYPE_I8, (int64_t)(bb * pool_blocks));
+        ggml_backend_buffer_t buf2 = ggml_backend_alloc_ctx_tensors(ctx2, be);
+        TEST_ASSERT(buf2 != nullptr);
+
+        std::vector<uint8_t> k2_pat(bb * (size_t)pool_blocks);
+        std::vector<uint8_t> v2_pat(bb * (size_t)pool_blocks);
+        for (size_t i = 0; i < k2_pat.size(); ++i) {
+            k2_pat[i] = (uint8_t)((0x80u + i * 7) & 0xFFu);
+            v2_pat[i] = (uint8_t)((0x40u + i * 11) & 0xFFu);
+        }
+        ggml_backend_tensor_set(k2, k2_pat.data(), 0, k2_pat.size());
+        ggml_backend_tensor_set(v2, v2_pat.data(), 0, v2_pat.size());
+
+        res.rebind_tensors(be, {{k2, 0, bb}, {v2, 0, bb}});
+
+        std::vector<int32_t> prompt(640, 2);
+        auto ar = sm.admit(2, prompt, SamplerCfg{});
+        TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+        const int s0 = ar.slot;
+        res.init_slot(s0, sm.slot(s0).handle, 64);
+
+        // Record physical blocks for chunk 1 before eviction.
+        TEST_ASSERT(res.ensure_capacity(s0, 0, 512, err));
+        TEST_ASSERT(sm.append_prefill(s0, 512).ok);
+        res.on_tokens_written(s0, 0, 512);
+        PagedKvSequenceSnapshot snap;
+        TEST_ASSERT(pool.sequence(sm.slot(s0).handle, snap) == PagedKvStatus::Ok);
+        std::vector<uint32_t> c1_blocks(snap.block_table.begin() + bpc, snap.block_table.begin() + 2 * bpc);
+
+        // Evict chunk 1 & 2 -> D2H must read from k2/v2 (rebuilt cached_planes_), not stale k1/v1.
+        TEST_ASSERT(res.ensure_capacity(s0, 512, 128, err));
+        TEST_ASSERT(sm.append_prefill(s0, 128).ok);
+        res.on_tokens_written(s0, 512, 640);
+        TEST_ASSERT(!res.is_chunk_resident(s0, 1));
+        const uint8_t * h1 = res.host_chunk_data(s0, 1);
+        TEST_ASSERT(h1 != nullptr);
+        for (int b = 0; b < bpc; ++b) {
+            const uint32_t pb = c1_blocks[(size_t)b];
+            TEST_ASSERT(std::memcmp(h1 + (size_t)b * bb, k2_pat.data() + (size_t)pb * bb, bb) == 0);
+            TEST_ASSERT(std::memcmp(h1 + (size_t)bpc * bb + (size_t)b * bb, v2_pat.data() + (size_t)pb * bb, bb) == 0);
+        }
+
+        // Recall chunk 1 -> H2D must write into k2/v2 cleanly.
+        std::vector<float> scores(10, 0.0f);
+        scores[1] = 100.0f;
+        std::vector<int> picked;
+        TEST_ASSERT(res.apply_recall(s0, 640, 640, scores, 1, &picked, err));
+        TEST_ASSERT(!picked.empty() && picked[0] == 1);
+        TEST_ASSERT(res.is_chunk_resident(s0, 1));
+        TEST_ASSERT(pool.sequence(sm.slot(s0).handle, snap) == PagedKvStatus::Ok);
+        for (int b = 0; b < bpc; ++b) {
+            const uint32_t new_pb = snap.block_table[(size_t)bpc + (size_t)b];
+            const uint32_t old_pb = c1_blocks[(size_t)b];
+            std::vector<uint8_t> k_got(bb), v_got(bb);
+            ggml_backend_tensor_get(k2, k_got.data(), (size_t)new_pb * bb, bb);
+            ggml_backend_tensor_get(v2, v_got.data(), (size_t)new_pb * bb, bb);
+            TEST_ASSERT(std::memcmp(k_got.data(), k2_pat.data() + (size_t)old_pb * bb, bb) == 0);
+            TEST_ASSERT(std::memcmp(v_got.data(), v2_pat.data() + (size_t)old_pb * bb, bb) == 0);
+        }
+
+        res.clear(s0);
+        sm.retire(s0);
+        TEST_ASSERT(res.detach_tensors());
+        ggml_backend_buffer_free(buf2);
+        ggml_free(ctx2);
+    }
+
+    ggml_backend_free(be);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_kvflash_pager_serial_freelist_reuse_and_cleanup) {
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) return;
+
+    constexpr int n_layers = 2;
+    constexpr int n_head_kv = 2;
+    constexpr int head_dim = 64;
+    constexpr int chunk_tokens = 64;
+    constexpr int pool_tokens = 512;  // 8 chunks
+
+    ggml_init_params ip{ggml_tensor_overhead() * 16, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    std::vector<ggml_tensor *> ks(n_layers), vs(n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        ks[(size_t)l] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head_dim, pool_tokens, n_head_kv);
+        vs[(size_t)l] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, head_dim, pool_tokens, n_head_kv);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    TEST_ASSERT(buf != nullptr);
+
+    KvFlashConfig pc;
+    pc.chunk_tokens = chunk_tokens;
+    pc.pool_tokens = pool_tokens;
+    pc.sink_chunks = 1;
+    pc.tail_window_chunks = 2;
+
+    const size_t row_bytes = ks[0]->nb[1];
+    const size_t seg_bytes = (size_t)chunk_tokens * row_bytes;
+    const size_t chunk_bytes = (size_t)n_layers * 2 * (size_t)n_head_kv * seg_bytes;
+
+    auto write_chunk_pattern = [&](KvFlashPager & pager, int c, uint8_t seed) {
+        std::vector<uint8_t> seg(seg_bytes);
+        int blk = -1;
+        for (int t = 0; t < chunk_tokens; ++t) {
+            const int row = pager.slot_for((int64_t)c * chunk_tokens + t);
+            TEST_ASSERT(row >= 0);
+            if (t == 0) blk = row / chunk_tokens;
+        }
+        for (int l = 0; l < n_layers; ++l) {
+            for (int kv = 0; kv < 2; ++kv) {
+                ggml_tensor * t = (kv == 0) ? ks[(size_t)l] : vs[(size_t)l];
+                for (int h = 0; h < n_head_kv; ++h) {
+                    const uint8_t val = (uint8_t)((seed + c * 17 + l * 5 + kv * 3 + h) & 0xFFu);
+                    std::fill(seg.begin(), seg.end(), val);
+                    const size_t off = (size_t)blk * chunk_tokens * t->nb[1] + (size_t)h * t->nb[2];
+                    ggml_backend_tensor_set(t, seg.data(), off, seg_bytes);
+                }
+            }
+        }
+    };
+
+    auto verify_chunk_pattern = [&](const KvFlashPager & pager, int c, uint8_t seed) {
+        std::vector<uint8_t> got(chunk_bytes);
+        pager.read_chunk(c, got.data());
+        size_t off = 0;
+        for (int l = 0; l < n_layers; ++l) {
+            for (int kv = 0; kv < 2; ++kv) {
+                for (int h = 0; h < n_head_kv; ++h) {
+                    const uint8_t val = (uint8_t)((seed + c * 17 + l * 5 + kv * 3 + h) & 0xFFu);
+                    for (size_t i = 0; i < seg_bytes; ++i) {
+                        TEST_ASSERT(got[off + i] == val);
+                    }
+                    off += seg_bytes;
+                }
+            }
+        }
+    };
+
+    {
+        KvFlashPager pager;
+        for (bool pinned : {true, false}) {
+            pager.set_pinned_host_backing(pinned);
+            TEST_ASSERT(pager.attach(pc, ks, vs));
+
+            // Evict 8 chunks (16 chunks into 8-chunk pool), then truncate(6 * chunk_tokens)
+            // which calls release_host_() on dropped evicted chunks (recycling to freelist).
+            for (int c = 0; c < 16; ++c) write_chunk_pattern(pager, c, pinned ? 0x10u : 0x50u);
+            pager.synchronize_paging();
+            TEST_ASSERT(pager.stats().host_bytes == (int64_t)(8 * chunk_bytes));
+            TEST_ASSERT(pager.stats().page_outs == 8);
+
+            pager.truncate((int64_t)6 * chunk_tokens);
+            TEST_ASSERT(pager.stats().host_bytes < (int64_t)(8 * chunk_bytes));
+
+            // Now truncate(0) to recycle all remaining host buffers to freelist.
+            pager.truncate(0);
+            TEST_ASSERT(pager.stats().host_bytes == 0);
+
+            // Re-evict 8 chunks -> pops all 8 recycled buffers from freelist.
+            for (int c = 0; c < 16; ++c) write_chunk_pattern(pager, c, pinned ? 0x20u : 0x60u);
+            pager.synchronize_paging();
+            TEST_ASSERT(pager.stats().host_bytes == (int64_t)(8 * chunk_bytes));
+            for (int c = 0; c < 16; ++c) verify_chunk_pattern(pager, c, pinned ? 0x20u : 0x60u);
+
+            // reset() recycles remaining host buffers; next attach()/cleanup_() frees both freelists cleanly.
+            pager.reset();
+            TEST_ASSERT(pager.stats().host_bytes == 0);
+        }
+        TEST_ASSERT(pager.attach(pc, ks, vs));
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(be);
+}
+#endif
+
+TEST_CASE(KvSlotResidencyFixture, test_global_epoch_tracks_residency_mutations_only) {
+    PagedKvPool pool(/*physical_block_count=*/96, /*max_sequences=*/2, /*block_size=*/16);
+    BatchSlotManager sm(pool, /*max_ctx=*/1024);
+    sm.set_max_resident_tokens(512);  // 8 chunks
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 512;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 64;
+    cfg.recall_chunks = 1;
+    cfg.tail_window_chunks = 1;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    uint64_t ep = res.global_epoch();
+    TEST_ASSERT(ep >= 1);
+
+    std::vector<int32_t> prompt(640, 3);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+
+    // 1. init_slot increments global_epoch().
+    res.init_slot(s0, sm.slot(s0).handle, /*preamble_tokens=*/64);
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    // 2. on_tokens_written increments when entering a new chunk (changed == true),
+    //    and stays unchanged for subsequent writes within already-resident chunks.
+    std::string err;
+    TEST_ASSERT(res.ensure_capacity(s0, 0, 1, err));
+    TEST_ASSERT(sm.append_prefill(s0, 1).ok);
+    res.on_tokens_written(s0, 0, 1);
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    TEST_ASSERT(res.ensure_capacity(s0, 1, 63, err));
+    TEST_ASSERT(sm.append_prefill(s0, 63).ok);
+    res.on_tokens_written(s0, 1, 64);
+    TEST_ASSERT(res.global_epoch() == ep);
+
+    // No-op on_tokens_written (new_pos <= old_pos) leaves global_epoch() unchanged.
+    res.on_tokens_written(s0, 64, 64);
+    TEST_ASSERT(res.global_epoch() == ep);
+
+    // Prefill up to resident budget (512 tokens = 8 chunks): chunks 1..7 become resident.
+    TEST_ASSERT(res.ensure_capacity(s0, 64, 448, err));
+    TEST_ASSERT(sm.append_prefill(s0, 448).ok);
+    res.on_tokens_written(s0, 64, 512);
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    // 3. Read-only queries leave global_epoch() unchanged.
+    TEST_ASSERT(res.is_chunk_resident(s0, 1));
+    TEST_ASSERT(res.resident_chunks(s0) == 8);
+    TEST_ASSERT(res.pinned_chunks(s0) == 1);
+    TEST_ASSERT(res.total_chunks(s0) == 8);
+    TEST_ASSERT(res.epoch(s0) >= 1);
+    TEST_ASSERT(res.host_chunk_data(s0, 1) == nullptr);
+    TEST_ASSERT(res.halo_chunk_dev_ptr(s0, 1) == nullptr);
+    TEST_ASSERT(res.count_evicted_halo_chunks(s0) == 0);
+    TEST_ASSERT(res.live_halo_mapped_bytes() == 0);
+    std::vector<int> ev_idx;
+    std::vector<const uint8_t *> ev_ptrs;
+    res.collect_evicted_chunk_indices(s0, ev_idx);
+    res.collect_evicted_halo_chunks(s0, ev_ptrs);
+    std::vector<int32_t> active_blks;
+    int res_toks = 0, prefix_res_toks = 0;
+    TEST_ASSERT(res.build_active_block_table(s0, 512, active_blks, res_toks, prefix_res_toks));
+    TEST_ASSERT(res.would_evict(s0, 512, 128));
+    TEST_ASSERT(res.global_epoch() == ep);
+
+    // 4. Eviction via ensure_capacity increments global_epoch().
+    TEST_ASSERT(res.ensure_capacity(s0, 512, 128, err));
+    TEST_ASSERT(!res.is_chunk_resident(s0, 1));
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    TEST_ASSERT(sm.append_prefill(s0, 128).ok);
+    res.on_tokens_written(s0, 512, 640);
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    // Read-only queries with evicted chunks + capture_snapshot + build_restore_resident_mask.
+    res.collect_evicted_chunk_indices(s0, ev_idx);
+    TEST_ASSERT(!ev_idx.empty());
+    KvSlotResidency::Snapshot snap;
+    TEST_ASSERT(res.capture_snapshot(s0, 640, snap, err));
+    std::vector<uint8_t> bm, cm;
+    res.build_restore_resident_mask(snap, 64, bm, cm);
+    TEST_ASSERT(res.global_epoch() == ep);
+
+    // 5. Recall via apply_recall increments global_epoch().
+    std::vector<float> scores(10, 0.0f);
+    scores[1] = 100.0f;
+    std::vector<int> picked;
+    TEST_ASSERT(res.apply_recall(s0, 640, 640, scores, 1, &picked, err));
+    TEST_ASSERT(!picked.empty() && picked[0] == 1);
+    TEST_ASSERT(res.is_chunk_resident(s0, 1));
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    // 6. truncate increments global_epoch().
+    TEST_ASSERT(res.truncate(s0, 384));
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    // 7. clear increments global_epoch().
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    // 8. restore_snapshot increments global_epoch().
+    std::vector<int32_t> prompt2(704, 3);
+    auto ar1 = sm.admit(2, prompt2, SamplerCfg{});
+    TEST_ASSERT(ar1.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s1 = ar1.slot;
+    std::vector<uint32_t> bt1;
+    TEST_ASSERT(sm.seed_evicted_prefix(s1, 640, bm, bt1));
+    TEST_ASSERT(res.restore_snapshot(s1, sm.slot(s1).handle, snap, 64, cm, bt1, err));
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    res.clear(s1);
+    sm.retire(s1);
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    // 9. rebind_tensors and detach_tensors increment global_epoch().
+    res.rebind_tensors(nullptr, {});
+    TEST_ASSERT(res.global_epoch() > ep);
+    ep = res.global_epoch();
+
+    TEST_ASSERT(res.detach_tensors());
+    TEST_ASSERT(res.global_epoch() > ep);
 }

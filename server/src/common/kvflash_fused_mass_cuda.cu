@@ -5,12 +5,18 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace luce::common {
 
@@ -803,7 +809,7 @@ bool kvflash_k2_quantize_paged_q8(
         KvFlashFusedWs * ws, const std::vector<const uint8_t *> & pool_k, size_t pool_nb2,
         int L, int HK, int D, int ct, int block_size,
         const std::vector<int32_t> & phys_blocks, const std::vector<int32_t> & dst_k2_slots,
-        void * k2_dev, std::string * err, bool * out_synced) {
+        void * k2_dev, std::string * err, bool * out_synced, void * fence_stream) {
     if (out_synced) *out_synced = true;
     auto fail = [&](const char * m) { if (err) *err = m; return false; };
     const int n_chunks = (int)dst_k2_slots.size();
@@ -827,7 +833,16 @@ bool kvflash_k2_quantize_paged_q8(
     kp.block_size = block_size;
     kp.bpc = bpc;
 
+    int target_dev = ws->device;
+    if (target_dev < 0) {
+        if (!kvflash_cuda_check(cudaGetDevice(&target_dev), "k2_quantize_paged cudaGetDevice", err)) {
+            return false;
+        }
+    }
+    ScopedCudaDevice dev_guard(target_dev);
+    if (!dev_guard.ok) return fail("k2_quantize_paged: cudaSetDevice failed");
     if (!ensure_ws_stream(ws, err)) return false;
+    if (!fence_onto_ws_stream(ws, target_dev, fence_stream, err)) return false;
     if (!ws->grow(ws->q_phys, ws->q_phys_b, phys_blocks.size() * sizeof(int32_t), err) ||
         !ws->grow(ws->q_dst, ws->q_dst_b, dst_k2_slots.size() * sizeof(int32_t), err)) {
         return false;
@@ -1035,19 +1050,15 @@ bool kvflash_fused_run_paged(
         !kvflash_cuda_check(cudaMemcpyAsync(ws->qd, ws->host_qd.data(), qd_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qd", err) ||
         !kvflash_cuda_check(cudaMemcpyAsync(ws->qsum, ws->host_qsum.data(), qd_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qsum", err) ||
         !kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_k2, ws->host_chunk_k2.data(), (size_t)g.C * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d k2_slot", err) ||
-        !kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_blks, ws->host_chunk_blks.data(), (size_t)g.C * bpc * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d chunk_blks", err) ||
-        !kvflash_cuda_check(cudaStreamSynchronize(st), "sync up", err)) {
+        !kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_blks, ws->host_chunk_blks.data(), (size_t)g.C * bpc * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d chunk_blks", err)) {
         return drain_fail(nullptr);
     }
-    const double t_up = ms(t0, clk::now());
-    double t_kernel = 0, t_reduce = 0;
     int tiles = 0;
     for (int q0 = 0; q0 < g.nq; q0 += tile, tiles++) {
         const int nqt = std::min(tile, g.nq - q0);
         PartArgs a{g.L, g.HK, g.Hq, G, g.D, nblk, g.ct, g.C, nqt, q0, planes};
         const int P = nqt * G;
         const int threads = wmma ? std::min(12, (P + 15) / 16) * 32 : std::min(256, (P + 31) / 32 * 32);
-        const auto ta = clk::now();
         dim3 grid((g.C + kCpb - 1) / kCpb, g.HK, g.L);
         if (has_overflow && tiles > 0) {
             if (!kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_k2, ws->host_chunk_k2.data(), (size_t)g.C * sizeof(int32_t),
@@ -1104,24 +1115,17 @@ bool kvflash_fused_run_paged(
             }
         }
         const cudaError_t part_le = cudaGetLastError();
-        const cudaError_t part_se = cudaStreamSynchronize(st);
-        if (!kvflash_cuda_check(part_le, "partials paged launch", err) ||
-            !kvflash_cuda_check(part_se, "partials paged", err)) {
+        if (!kvflash_cuda_check(part_le, "partials paged launch", err)) {
             return drain_fail(nullptr);
         }
-        const auto tb = clk::now();
         plane_reduce_kernel<<<nqt * planes, 256, 0, st>>>(ws->part, g.C, planes, ws->mz);
         dim3 g2((g.C + 127) / 128, nqt);
         chunk_aggregate_kernel<<<g2, 128, 0, st>>>(ws->part, ws->mz, g.C, planes, nqt, q0, g.nq, ws->out);
         const cudaError_t red_le = cudaGetLastError();
-        const cudaError_t red_se = cudaStreamSynchronize(st);
-        if (!kvflash_cuda_check(red_le, "reduce launch", err) ||
-            !kvflash_cuda_check(red_se, "reduce", err)) {
+        if (!kvflash_cuda_check(red_le, "reduce launch", err)) {
             return drain_fail(nullptr);
         }
-        t_kernel += ms(ta, tb); t_reduce += ms(tb, clk::now());
     }
-    const auto td = clk::now();
     const size_t n_elems = (size_t)g.nq * (size_t)g.C;
     const size_t nb = n_elems * sizeof(float);
     ws->host_out.resize(3 * n_elems);
@@ -1135,10 +1139,104 @@ bool kvflash_fused_run_paged(
     std::memcpy(out_top,  ws->host_out.data() + n_elems, nb);
     std::memcpy(out_max,  ws->host_out.data() + 2 * n_elems, nb);
     if (tm) {
-        tm->up_ms = t_up; tm->kernel_ms = t_kernel; tm->reduce_ms = t_reduce; tm->down_ms = ms(td, clk::now());
+        tm->up_ms = 0.0; tm->kernel_ms = 0.0; tm->reduce_ms = 0.0; tm->down_ms = ms(t0, clk::now());
         tm->partial_bytes = (size_t)tile * per_q; tm->tiles = tiles;
     }
     return true;
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+namespace {
+size_t halo_page_round(size_t bytes) {
+    static const size_t page_sz = []() -> size_t {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? static_cast<size_t>(ps) : size_t(4096);
+    }();
+    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (page_sz - 1)) return 0;
+    return (bytes + page_sz - 1) & ~(page_sz - 1);
+}
+}  // namespace
+#endif
+
+uint8_t * kvflash_halo_host_alloc(size_t bytes, const uint8_t ** out_halo_dev_ptr) {
+    if (out_halo_dev_ptr) *out_halo_dev_ptr = nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (bytes == 0) return nullptr;
+    static const int halo_dev = []() -> int {
+        int ndev = 0;
+        if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 2) return -1;
+        // Require a distinct integrated UMA worker device (e.g. Strix Halo gfx1151).
+        for (int d = 0; d < ndev; ++d) {
+            if (d == 0) continue;
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, d) == hipSuccess && prop.integrated) return d;
+        }
+        return -1;
+    }();
+    if (halo_dev < 0) return nullptr;
+    ScopedCudaDevice dev_guard(halo_dev);
+    if (!dev_guard.ok) return nullptr;
+    void * hptr = nullptr;
+    void * dptr = nullptr;
+#if defined(__linux__)
+    // Use anonymous 4 KiB pages + hipHostRegister (KFD USERPTR) instead of
+    // hipHostMalloc so amdgpu ttm_pool_alloc never stalls on order=9 (2 MiB)
+    // direct compaction when model files occupy Linux page cache.
+    const size_t alloc_bytes = halo_page_round(bytes);
+    if (alloc_bytes == 0) return nullptr;
+    hptr = mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hptr == MAP_FAILED) return nullptr;
+    (void)madvise(hptr, alloc_bytes, MADV_NOHUGEPAGE);
+    hipError_t err = hipHostRegister(
+        hptr, alloc_bytes, hipHostRegisterMapped | hipHostRegisterPortable);
+    if (err != hipSuccess) {
+        (void)munmap(hptr, alloc_bytes);
+        if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) (void)hipGetLastError();
+        return nullptr;
+    }
+    err = hipHostGetDevicePointer(&dptr, hptr, 0);
+    if (err != hipSuccess) {
+        (void)hipHostUnregister(hptr);
+        (void)munmap(hptr, alloc_bytes);
+        (void)hipGetLastError();
+        return nullptr;
+    }
+#else
+    hipError_t err = hipHostMalloc(&hptr, bytes, hipHostMallocMapped);
+    if (err != hipSuccess) {
+        // ROCm 7 preserves thread-local sticky errors across successful calls; consume expected OOM.
+        if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) (void)hipGetLastError();
+        return nullptr;
+    }
+    err = hipHostGetDevicePointer(&dptr, hptr, 0);
+    if (err != hipSuccess) {
+        (void)hipHostFree(hptr);
+        (void)hipGetLastError();
+        return nullptr;
+    }
+#endif
+    if (out_halo_dev_ptr) *out_halo_dev_ptr = static_cast<const uint8_t *>(dptr);
+    return static_cast<uint8_t *>(hptr);
+#else
+    (void)bytes;
+    return nullptr;
+#endif
+}
+
+void kvflash_halo_host_free(uint8_t * ptr, size_t bytes) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+    if (!ptr) return;
+    (void)hipHostUnregister(ptr);
+    const size_t alloc_bytes = halo_page_round(bytes);
+    if (alloc_bytes > 0) (void)munmap(ptr, alloc_bytes);
+#elif defined(__HIP_PLATFORM_AMD__)
+    (void)bytes;
+    if (ptr) (void)hipHostFree(ptr);
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
 }
 
 }  // namespace luce::common
