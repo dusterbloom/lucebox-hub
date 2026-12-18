@@ -42,6 +42,7 @@
 #include "common/chain_rollback_policy.h"
 #include "common/lora.h"
 #include "common/batching/paged_kv_pool.h"
+#include "common/gpu_runtime_compat.h"
 #include "common/kv_rotation.h"
 #include "common/kvflash_query_capture.h"
 #include "common/specla_commit_cuda.h"
@@ -568,11 +569,24 @@ void reset_recurrent_state(TargetCache & c) {
 
 void reset_recurrent_slot(TargetCache & c, int slot) {
     if (slot < 0 || slot >= c.n_seq_slots) return;
-    auto clear_slot = [slot, n = c.n_seq_slots](ggml_tensor * t) {
+    cudaStream_t stream = (c.backend && ggml_backend_is_cuda(c.backend))
+        ? static_cast<cudaStream_t>(ggml_backend_cuda_enter_stream(c.backend))
+        : nullptr;
+    const ggml_backend_buffer_type_t dev_buft =
+        stream ? ggml_backend_get_default_buffer_type(c.backend) : nullptr;
+    auto clear_slot = [slot, n = c.n_seq_slots, stream, dev_buft](ggml_tensor * t) {
         if (!t) return;
         // The slot axis is outermost, so slot s is one contiguous slab.
         const size_t bytes = ggml_nbytes(t) / (size_t)n;
-        ggml_backend_tensor_memset(t, 0, (size_t)slot * bytes, bytes);
+        if (bytes == 0) return;
+        const size_t off = (size_t)slot * bytes;
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (stream && buf && !ggml_backend_buffer_is_host(buf) &&
+            ggml_backend_buffer_get_type(buf) == dev_buft && t->data &&
+            cudaMemsetAsync(static_cast<uint8_t *>(t->data) + off, 0, bytes, stream) == cudaSuccess) {
+            return;
+        }
+        ggml_backend_tensor_memset(t, 0, off, bytes);
     };
     for (ggml_tensor * t : c.ssm_state)  clear_slot(t);
     for (ggml_tensor * t : c.conv_state) clear_slot(t);

@@ -15,6 +15,7 @@
 #include "common/batching/chain_spec_shapes.h"
 #include "common/dflash/dflash2_head.h"
 #include "common/kvflash_query_capture.h"
+#include "common/peer_access.h"
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
 #include "internal.h"
@@ -629,7 +630,26 @@ bool Qwen35BatchEngine::prepare_chain_drafts(
         if (b_.draft_backend_) {
             ggml_backend_synchronize(b_.draft_backend_);
         }
-        for (const ChainDraftLane & lane : draft_lanes_scratch_) {
+        // Fence any async target_feat writes (e.g. from prior greedy chain commit)
+    // onto luce_copy_stream before draft_kv_begin_step reads mirror.target_feat.
+    if (!draft_lanes_scratch_.empty() && b_.target_backend_) {
+        void * target_stream = ggml_backend_is_cuda(b_.target_backend_)
+            ? ggml_backend_cuda_enter_stream(b_.target_backend_) : nullptr;
+        if (target_stream) {
+            const int target_dev = draft_lanes_scratch_.front().mirror->target_device;
+            bool fenced = luce_fence_stream_onto_copy_stream(
+                target_stream, target_dev, draft_lanes_scratch_.front().mirror->device);
+            if (fenced && draft_lanes_scratch_.front().mirror->device != target_dev) {
+                fenced = luce_fence_stream_onto_copy_stream(
+                    target_stream, target_dev, target_dev);
+            }
+            if (!fenced) ggml_backend_synchronize(b_.target_backend_);
+        } else {
+            ggml_backend_synchronize(b_.target_backend_);
+        }
+    }
+
+    for (const ChainDraftLane & lane : draft_lanes_scratch_) {
             if (lane.state) draft_kv_reset(*lane.state);
         }
         for (const std::unique_ptr<DraftKvState> & state : dummies) {
@@ -708,6 +728,25 @@ bool Qwen35BatchEngine::prepare_chain_drafts(
         return true;
     };
 
+    // Fence any async target_feat writes (e.g. from prior greedy chain commit)
+    // onto luce_copy_stream before draft_kv_begin_step reads mirror.target_feat.
+    if (!draft_lanes_scratch_.empty() && b_.target_backend_) {
+        void * target_stream = ggml_backend_is_cuda(b_.target_backend_)
+            ? ggml_backend_cuda_enter_stream(b_.target_backend_) : nullptr;
+        if (target_stream) {
+            const int target_dev = draft_lanes_scratch_.front().mirror->target_device;
+            bool fenced = luce_fence_stream_onto_copy_stream(
+                target_stream, target_dev, draft_lanes_scratch_.front().mirror->device);
+            if (fenced && draft_lanes_scratch_.front().mirror->device != target_dev) {
+                fenced = luce_fence_stream_onto_copy_stream(
+                    target_stream, target_dev, target_dev);
+            }
+            if (!fenced) ggml_backend_synchronize(b_.target_backend_);
+        } else {
+            ggml_backend_synchronize(b_.target_backend_);
+        }
+    }
+
     for (const ChainDraftLane & lane : draft_lanes_scratch_) {
         if (!draft_kv_begin_step(
                 *lane.state, dw, b_.draft_backend_, *lane.mirror,
@@ -728,6 +767,25 @@ bool Qwen35BatchEngine::prepare_chain_drafts(
     if (draft_real_roots_scratch_.capacity() < draft_lanes_scratch_.size()) {
         draft_real_roots_scratch_.reserve(draft_lanes_scratch_.size());
     }
+    // Fence any async target_feat writes (e.g. from prior greedy chain commit)
+    // onto luce_copy_stream before draft_kv_begin_step reads mirror.target_feat.
+    if (!draft_lanes_scratch_.empty() && b_.target_backend_) {
+        void * target_stream = ggml_backend_is_cuda(b_.target_backend_)
+            ? ggml_backend_cuda_enter_stream(b_.target_backend_) : nullptr;
+        if (target_stream) {
+            const int target_dev = draft_lanes_scratch_.front().mirror->target_device;
+            bool fenced = luce_fence_stream_onto_copy_stream(
+                target_stream, target_dev, draft_lanes_scratch_.front().mirror->device);
+            if (fenced && draft_lanes_scratch_.front().mirror->device != target_dev) {
+                fenced = luce_fence_stream_onto_copy_stream(
+                    target_stream, target_dev, target_dev);
+            }
+            if (!fenced) ggml_backend_synchronize(b_.target_backend_);
+        } else {
+            ggml_backend_synchronize(b_.target_backend_);
+        }
+    }
+
     for (const ChainDraftLane & lane : draft_lanes_scratch_) {
         draft_batch_states_scratch_.push_back(lane.state);
         draft_real_roots_scratch_.push_back(lane.root);
@@ -746,8 +804,13 @@ bool Qwen35BatchEngine::prepare_chain_drafts(
         draft_batch_states_scratch_.push_back(dummy);
     }
 
-    // One copy-stream sync after queuing feature copies for every lane.
-    if (!sync_feature_ring_copy_stream(draft_lanes_scratch_.front().mirror->device)) {
+    // Fence copy-stream feature writes onto draft_backend_ stream (GPU-side ordering).
+    void * draft_stream = (b_.draft_backend_ && ggml_backend_is_cuda(b_.draft_backend_))
+        ? ggml_backend_cuda_enter_stream(b_.draft_backend_) : nullptr;
+    const bool ring_ready = draft_stream
+        ? luce_copy_stream_fence_onto(draft_lanes_scratch_.front().mirror->device, draft_stream)
+        : sync_feature_ring_copy_stream(draft_lanes_scratch_.front().mirror->device);
+    if (!ring_ready) {
         reset_lanes();
         return false;
     }
@@ -3159,10 +3222,11 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
         b_.target_backend_, graph.feature_commit_rows,
         chain_feature_commit_rows_.data(), 0,
         sizeof(int32_t) * chain_feature_commit_rows_.size());
-    // Tree commit kernels run on gdn-replay-log's dedicated commit_stream,
-    // which does not implicitly order after b_.target_backend_'s non-blocking
-    // stream; sync once so all four uploaded index tables are visible.
-    ggml_backend_synchronize(b_.target_backend_);
+    void * target_stream = (b_.target_backend_ && ggml_backend_is_cuda(b_.target_backend_))
+        ? ggml_backend_cuda_enter_stream(b_.target_backend_) : nullptr;
+    if (!target_stream && b_.target_backend_) {
+        ggml_backend_synchronize(b_.target_backend_);
+    }
 
     const size_t n_delta = b_.cache_.ssm_state.size();
     if (n_delta == 0 || graph.delta_captures.size() != n_delta ||
@@ -3207,8 +3271,7 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     }
 
     // Validate from the host copies just uploaded (no read-back) and commit
-    // with one launch per kind. A refused preflight changes nothing, so the
-    // device-validated transaction then runs as before.
+    // with one launch per kind on target_stream (fallback to sync commit if !target_stream).
     bool committed = false;
     if (static_cast<int64_t>(chain_accepted_prefixes_.size()) ==
             ggml_nelements(graph.accepted_prefixes) &&
@@ -3218,18 +3281,32 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
             ggml_nelements(graph.commit_rows) &&
         static_cast<int64_t>(chain_feature_commit_rows_.size()) ==
             ggml_nelements(graph.feature_commit_rows)) {
-        committed = ggml_backend_cuda_tree_commit_transaction_host(
-            chain_caches_.data(), static_cast<int>(chain_caches_.size()),
-            graph.tree_features, b_.cache_.target_feat,
-            graph.feature_commit_rows,
-            chain_replay_logs_.data(), chain_states_.data(),
-            chain_conv_inputs_.data(), chain_conv_states_.data(),
-            static_cast<int>(n_delta),
-            graph.commit_rows, graph.accepted_prefixes,
-            graph.commit_slot_ids,
-            fixed_chain_.scratch_base, fixed_chain_.scratch_stride,
-            chain_commit_rows_.data(), chain_accepted_prefixes_.data(),
-            chain_commit_slots_.data(), chain_feature_commit_rows_.data());
+        committed = target_stream
+            ? ggml_backend_cuda_tree_commit_transaction_host_on_stream(
+                chain_caches_.data(), static_cast<int>(chain_caches_.size()),
+                graph.tree_features, b_.cache_.target_feat,
+                graph.feature_commit_rows,
+                chain_replay_logs_.data(), chain_states_.data(),
+                chain_conv_inputs_.data(), chain_conv_states_.data(),
+                static_cast<int>(n_delta),
+                graph.commit_rows, graph.accepted_prefixes,
+                graph.commit_slot_ids,
+                fixed_chain_.scratch_base, fixed_chain_.scratch_stride,
+                chain_commit_rows_.data(), chain_accepted_prefixes_.data(),
+                chain_commit_slots_.data(), chain_feature_commit_rows_.data(),
+                target_stream)
+            : ggml_backend_cuda_tree_commit_transaction_host(
+                chain_caches_.data(), static_cast<int>(chain_caches_.size()),
+                graph.tree_features, b_.cache_.target_feat,
+                graph.feature_commit_rows,
+                chain_replay_logs_.data(), chain_states_.data(),
+                chain_conv_inputs_.data(), chain_conv_states_.data(),
+                static_cast<int>(n_delta),
+                graph.commit_rows, graph.accepted_prefixes,
+                graph.commit_slot_ids,
+                fixed_chain_.scratch_base, fixed_chain_.scratch_stride,
+                chain_commit_rows_.data(), chain_accepted_prefixes_.data(),
+                chain_commit_slots_.data(), chain_feature_commit_rows_.data());
         static std::atomic<bool> warned{false};
         if (!committed && !warned.exchange(true)) {
             std::fprintf(stderr,
@@ -3237,19 +3314,33 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
                 "using the device-validated commit transaction\n");
         }
     }
-    if (!committed &&
-        !ggml_backend_cuda_tree_commit_transaction(
-            chain_caches_.data(), static_cast<int>(chain_caches_.size()),
-            graph.tree_features, b_.cache_.target_feat,
-            graph.feature_commit_rows,
-            chain_replay_logs_.data(), chain_states_.data(),
-            chain_conv_inputs_.data(), chain_conv_states_.data(),
-            static_cast<int>(n_delta),
-            graph.commit_rows, graph.accepted_prefixes,
-            graph.commit_slot_ids,
-            fixed_chain_.scratch_base, fixed_chain_.scratch_stride)) {
-        result.error = "fixed chain commit preflight failed";
-        return result;
+    if (!committed) {
+        const bool ok_dev = target_stream
+            ? ggml_backend_cuda_tree_commit_transaction_on_stream(
+                chain_caches_.data(), static_cast<int>(chain_caches_.size()),
+                graph.tree_features, b_.cache_.target_feat,
+                graph.feature_commit_rows,
+                chain_replay_logs_.data(), chain_states_.data(),
+                chain_conv_inputs_.data(), chain_conv_states_.data(),
+                static_cast<int>(n_delta),
+                graph.commit_rows, graph.accepted_prefixes,
+                graph.commit_slot_ids,
+                fixed_chain_.scratch_base, fixed_chain_.scratch_stride,
+                target_stream)
+            : ggml_backend_cuda_tree_commit_transaction(
+                chain_caches_.data(), static_cast<int>(chain_caches_.size()),
+                graph.tree_features, b_.cache_.target_feat,
+                graph.feature_commit_rows,
+                chain_replay_logs_.data(), chain_states_.data(),
+                chain_conv_inputs_.data(), chain_conv_states_.data(),
+                static_cast<int>(n_delta),
+                graph.commit_rows, graph.accepted_prefixes,
+                graph.commit_slot_ids,
+                fixed_chain_.scratch_base, fixed_chain_.scratch_stride);
+        if (!ok_dev) {
+            result.error = "fixed chain commit preflight failed";
+            return result;
+        }
     }
 
     for (int lane_index = 0; lane_index < spec_count; ++lane_index) {

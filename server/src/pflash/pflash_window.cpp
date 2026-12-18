@@ -98,6 +98,7 @@ void run_window(DrafterContext & drafter, bool & loaded,
         if (window.loaded) window.loaded();
     }
 
+    bool any_failed = false;
     for (size_t index = 0; index < requests.size(); ++index) {
         const CompressRequest & request = requests[index];
         if (!scorable(request)) continue;
@@ -105,6 +106,8 @@ void run_window(DrafterContext & drafter, bool & loaded,
         if (results[index].ok) {
             std::fprintf(stderr, "[%s] %zu -> %zu tokens\n", tag,
                          request.input_ids.size(), results[index].compressed_ids.size());
+        } else {
+            any_failed = true;
         }
     }
 
@@ -113,15 +116,13 @@ void run_window(DrafterContext & drafter, bool & loaded,
         // call restores them once the drafter is loaded again.
         if (loaded) drafter_offload_sessions(drafter);
         release_drafter(drafter, loaded, window);
-    } else if (loaded && drafter.backend &&
+    } else if (any_failed && loaded && drafter.backend &&
                std::find(window.shared_backends.begin(), window.shared_backends.end(),
                          drafter.backend) == window.shared_backends.end()) {
-        // A resident drafter owns its backend: on non-VMM devices that
-        // backend's pool keeps every operator temporary of the last scoring
-        // run (GiBs after a long prompt) until it is trimmed. Scoring
-        // sessions are tensors of their own and are unaffected.
+        // Reclaim cached pool temporaries on scoring failure / OOM; healthy
+        // resident windows keep their pool intact to avoid per-request stalls.
         const size_t trimmed = ggml_backend_cuda_trim_pool(drafter.backend);
-        std::fprintf(stderr, "[%s] trimmed %.1f MiB from the drafter pool\n",
+        std::fprintf(stderr, "[%s] trimmed %.1f MiB from the drafter pool after failure\n",
                      tag, trimmed / (1024.0 * 1024.0));
     }
 

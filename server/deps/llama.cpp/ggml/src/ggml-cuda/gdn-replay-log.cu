@@ -54,10 +54,19 @@ bool commit_sync(int device) {
 
 // Validation reads may run before the commit selects `device`; restore the
 // caller's device so a validate-only call has no side effect.
-bool read_to_host(int device, void * dst, const void * src, size_t bytes) {
+bool read_to_host(int device, void * dst, const void * src, size_t bytes,
+                  cudaStream_t stream_override = nullptr) {
     int previous = -1;
     if (cudaGetDevice(&previous) != cudaSuccess) return false;
-    cudaStream_t stream = commit_stream(device);
+    cudaStream_t stream = stream_override;
+    if (stream) {
+        if (cudaSetDevice(device) != cudaSuccess) {
+            (void) cudaSetDevice(previous);
+            return false;
+        }
+    } else {
+        stream = commit_stream(device);
+    }
     const bool ok = stream &&
         cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
         cudaStreamSynchronize(stream) == cudaSuccess;
@@ -288,7 +297,8 @@ static bool gdn_replay_log_commit_many_impl(
         int n_layers,
         const ggml_tensor * accepted_prefixes,
         const ggml_tensor * active_slot_ids,
-        commit_mode mode) {
+        commit_mode mode,
+        cudaStream_t stream_override = nullptr) {
     const bool prevalidated = mode == commit_mode::COMMIT_PREVALIDATED;
     const bool commit = mode != commit_mode::VALIDATE;
     const bool synchronize = mode == commit_mode::COMMIT;
@@ -311,8 +321,8 @@ static bool gdn_replay_log_commit_many_impl(
         std::vector<int32_t> accepted((size_t) n_seqs);
         std::vector<int32_t> slots((size_t) n_seqs);
         const size_t map_bytes = (size_t) n_seqs*sizeof(int32_t);
-        if (!read_to_host(device, accepted.data(), accepted_prefixes->data, map_bytes) ||
-            !read_to_host(device, slots.data(), active_slot_ids->data, map_bytes)) return false;
+        if (!read_to_host(device, accepted.data(), accepted_prefixes->data, map_bytes, stream_override) ||
+            !read_to_host(device, slots.data(), active_slot_ids->data, map_bytes, stream_override)) return false;
 
         int common_tokens = -1;
         int common_state_slots = -1;
@@ -370,7 +380,7 @@ static bool gdn_replay_log_commit_many_impl(
     if (!commit) return true;
     ggml_cuda_set_device(device);
     // A null stream would be the legacy default stream; never launch on it.
-    cudaStream_t stream = commit_stream(device);
+    cudaStream_t stream = stream_override ? stream_override : commit_stream(device);
     if (!stream) return false;
     constexpr int threads = 256;
     (void) cudaGetLastError();
@@ -417,7 +427,8 @@ static bool gdn_replay_log_commit_many_impl(
             (int) n_seqs, (int) conv_state->ne[2]);
     }
     if (cudaGetLastError() != cudaSuccess) return false;
-    return !synchronize || commit_sync(device);
+    return !synchronize ||
+        (stream_override ? cudaStreamSynchronize(stream_override) == cudaSuccess : commit_sync(device));
 }
 
 extern "C" bool ggml_backend_cuda_gdn_replay_log_commit_many(
@@ -448,7 +459,8 @@ static bool tree_cache_commit_many_impl(
         const ggml_tensor * active_slot_ids,
         int tree_scratch_base,
         int tree_scratch_stride,
-        commit_mode mode) {
+        commit_mode mode,
+        cudaStream_t stream_override = nullptr) {
     const bool prevalidated = mode == commit_mode::COMMIT_PREVALIDATED;
     const bool commit = mode != commit_mode::VALIDATE;
     const bool synchronize = mode == commit_mode::COMMIT;
@@ -474,9 +486,9 @@ static bool tree_cache_commit_many_impl(
         std::vector<int64_t> destinations((size_t) n_rows);
         std::vector<int32_t> slots((size_t) n_seqs);
         if (!read_to_host(device, destinations.data(), commit_rows->data,
-                       destinations.size()*sizeof(int64_t)) ||
+                       destinations.size()*sizeof(int64_t), stream_override) ||
             !read_to_host(device, slots.data(), active_slot_ids->data,
-                       slots.size()*sizeof(int32_t))) return false;
+                       slots.size()*sizeof(int32_t), stream_override)) return false;
         for (int index = 0; index < n_caches; ++index) {
             ggml_tensor * cache = caches[index];
             if (!cache || !ggml_is_contiguous(cache) || cache->ne[0] < 1 ||
@@ -504,7 +516,7 @@ static bool tree_cache_commit_many_impl(
     if (!commit) return true;
     ggml_cuda_set_device(device);
     // A null stream would be the legacy default stream; never launch on it.
-    cudaStream_t stream = commit_stream(device);
+    cudaStream_t stream = stream_override ? stream_override : commit_stream(device);
     if (!stream) return false;
     constexpr int threads = 256;
     (void) cudaGetLastError();
@@ -522,7 +534,8 @@ static bool tree_cache_commit_many_impl(
             tree_scratch_base, tree_scratch_stride);
     }
     if (cudaGetLastError() != cudaSuccess) return false;
-    return !synchronize || commit_sync(device);
+    return !synchronize ||
+        (stream_override ? cudaStreamSynchronize(stream_override) == cudaSuccess : commit_sync(device));
 }
 
 extern "C" bool ggml_backend_cuda_tree_cache_commit_many(
@@ -549,7 +562,8 @@ static bool tree_feature_commit_impl(
         const ggml_tensor * source,
         ggml_tensor * destination,
         const ggml_tensor * destination_rows,
-        commit_mode mode) {
+        commit_mode mode,
+        cudaStream_t stream_override = nullptr) {
     const bool prevalidated = mode == commit_mode::COMMIT_PREVALIDATED;
     const bool commit = mode != commit_mode::VALIDATE;
     const bool synchronize = mode == commit_mode::COMMIT;
@@ -574,7 +588,7 @@ static bool tree_feature_commit_impl(
             !same_device_pointer(destination_rows->data, device)) return false;
         std::vector<int32_t> rows((size_t) n_rows);
         if (!read_to_host(device, rows.data(), destination_rows->data,
-                       rows.size()*sizeof(int32_t))) return false;
+                       rows.size()*sizeof(int32_t), stream_override)) return false;
         for (int row : rows) {
             if (row < -1 || row >= destination->ne[1]) return false;
         }
@@ -582,7 +596,7 @@ static bool tree_feature_commit_impl(
     if (!commit) return true;
     ggml_cuda_set_device(device);
     // A null stream would be the legacy default stream; never launch on it.
-    cudaStream_t stream = commit_stream(device);
+    cudaStream_t stream = stream_override ? stream_override : commit_stream(device);
     if (!stream) return false;
     constexpr int threads = 256;
     const dim3 grid(
@@ -594,7 +608,8 @@ static bool tree_feature_commit_impl(
         (const int32_t *) destination_rows->data,
         source->nb[1], n_rows, (int) destination->ne[1]);
     if (cudaGetLastError() != cudaSuccess) return false;
-    return !synchronize || commit_sync(device);
+    return !synchronize ||
+        (stream_override ? cudaStreamSynchronize(stream_override) == cudaSuccess : commit_sync(device));
 }
 
 extern "C" bool ggml_backend_cuda_tree_feature_commit(
@@ -608,6 +623,77 @@ extern "C" bool ggml_backend_cuda_tree_feature_commit(
     if (!tree_feature_commit_impl(
             source, destination, destination_rows, commit_mode::COMMIT)) {
         GGML_ABORT("feature commit failed after mutation began");
+    }
+    return true;
+}
+
+static bool tree_commit_transaction_impl(
+        ggml_tensor * const * caches,
+        int n_caches,
+        const ggml_tensor * feature_source,
+        ggml_tensor * feature_destination,
+        const ggml_tensor * feature_destination_rows,
+        const ggml_tensor * const * replay_logs,
+        ggml_tensor * const * states,
+        const ggml_tensor * const * conv_inputs,
+        ggml_tensor * const * conv_states,
+        int n_layers,
+        const ggml_tensor * commit_rows,
+        const ggml_tensor * accepted_prefixes,
+        const ggml_tensor * active_slot_ids,
+        int tree_scratch_base,
+        int tree_scratch_stride,
+        cudaStream_t stream_override) {
+    if (!tree_cache_commit_many_impl(
+            caches, n_caches, commit_rows, active_slot_ids,
+            tree_scratch_base, tree_scratch_stride,
+            commit_mode::VALIDATE, stream_override)) {
+        std::fprintf(stderr, "[gdn-transaction] K/V preflight failed\n");
+        return false;
+    }
+    if (!tree_feature_commit_impl(
+            feature_source, feature_destination,
+            feature_destination_rows, commit_mode::VALIDATE, stream_override)) {
+        std::fprintf(stderr, "[gdn-transaction] feature preflight failed\n");
+        return false;
+    }
+    if (!gdn_replay_log_commit_many_impl(
+            replay_logs, states, conv_inputs, conv_states, n_layers,
+            accepted_prefixes, active_slot_ids, commit_mode::VALIDATE,
+            stream_override)) {
+        std::fprintf(stderr, "[gdn-transaction] recurrent preflight failed\n");
+        return false;
+    }
+
+    int transaction_device = -1;
+    if (!device_pointer(active_slot_ids->data, transaction_device) ||
+        !same_device_pointer(feature_source->data, transaction_device)) {
+        std::fprintf(stderr, "[gdn-transaction] mixed-device arguments\n");
+        return false;
+    }
+    // No recoverable error may escape after the first destination changes.
+    // Returning false here would let the caller run fallback from a mixed
+    // pre-commit/post-commit state.
+    if (!tree_cache_commit_many_impl(
+            caches, n_caches, commit_rows, active_slot_ids,
+            tree_scratch_base, tree_scratch_stride,
+            commit_mode::COMMIT_PREVALIDATED, stream_override)) {
+        GGML_ABORT("tree commit failed after K/V mutation began");
+    }
+    if (!tree_feature_commit_impl(
+            feature_source, feature_destination,
+            feature_destination_rows,
+            commit_mode::COMMIT_PREVALIDATED, stream_override)) {
+        GGML_ABORT("tree commit failed after feature mutation began");
+    }
+    if (!gdn_replay_log_commit_many_impl(
+            replay_logs, states, conv_inputs, conv_states, n_layers,
+            accepted_prefixes, active_slot_ids,
+            commit_mode::COMMIT_PREVALIDATED, stream_override)) {
+        GGML_ABORT("tree commit failed after recurrent mutation began");
+    }
+    if (!stream_override && !commit_sync(transaction_device)) {
+        GGML_ABORT("tree commit failed during final synchronization");
     }
     return true;
 }
@@ -628,57 +714,36 @@ extern "C" bool ggml_backend_cuda_tree_commit_transaction(
         const ggml_tensor * active_slot_ids,
         int tree_scratch_base,
         int tree_scratch_stride) {
-    if (!tree_cache_commit_many_impl(
-            caches, n_caches, commit_rows, active_slot_ids,
-            tree_scratch_base, tree_scratch_stride,
-            commit_mode::VALIDATE)) {
-        std::fprintf(stderr, "[gdn-transaction] K/V preflight failed\n");
-        return false;
-    }
-    if (!tree_feature_commit_impl(
-            feature_source, feature_destination,
-            feature_destination_rows, commit_mode::VALIDATE)) {
-        std::fprintf(stderr, "[gdn-transaction] feature preflight failed\n");
-        return false;
-    }
-    if (!gdn_replay_log_commit_many_impl(
-            replay_logs, states, conv_inputs, conv_states, n_layers,
-            accepted_prefixes, active_slot_ids, commit_mode::VALIDATE)) {
-        std::fprintf(stderr, "[gdn-transaction] recurrent preflight failed\n");
-        return false;
-    }
+    return tree_commit_transaction_impl(
+        caches, n_caches, feature_source, feature_destination,
+        feature_destination_rows, replay_logs, states, conv_inputs, conv_states,
+        n_layers, commit_rows, accepted_prefixes, active_slot_ids,
+        tree_scratch_base, tree_scratch_stride, nullptr);
+}
 
-    int transaction_device = -1;
-    if (!device_pointer(active_slot_ids->data, transaction_device) ||
-        !same_device_pointer(feature_source->data, transaction_device)) {
-        std::fprintf(stderr, "[gdn-transaction] mixed-device arguments\n");
-        return false;
-    }
-    // No recoverable error may escape after the first destination changes.
-    // Returning false here would let the caller run fallback from a mixed
-    // pre-commit/post-commit state.
-    if (!tree_cache_commit_many_impl(
-            caches, n_caches, commit_rows, active_slot_ids,
-            tree_scratch_base, tree_scratch_stride,
-            commit_mode::COMMIT_PREVALIDATED)) {
-        GGML_ABORT("tree commit failed after K/V mutation began");
-    }
-    if (!tree_feature_commit_impl(
-            feature_source, feature_destination,
-            feature_destination_rows,
-            commit_mode::COMMIT_PREVALIDATED)) {
-        GGML_ABORT("tree commit failed after feature mutation began");
-    }
-    if (!gdn_replay_log_commit_many_impl(
-            replay_logs, states, conv_inputs, conv_states, n_layers,
-            accepted_prefixes, active_slot_ids,
-            commit_mode::COMMIT_PREVALIDATED)) {
-        GGML_ABORT("tree commit failed after recurrent mutation began");
-    }
-    if (!commit_sync(transaction_device)) {
-        GGML_ABORT("tree commit failed during final synchronization");
-    }
-    return true;
+extern "C" bool ggml_backend_cuda_tree_commit_transaction_on_stream(
+        ggml_tensor * const * caches,
+        int n_caches,
+        const ggml_tensor * feature_source,
+        ggml_tensor * feature_destination,
+        const ggml_tensor * feature_destination_rows,
+        const ggml_tensor * const * replay_logs,
+        ggml_tensor * const * states,
+        const ggml_tensor * const * conv_inputs,
+        ggml_tensor * const * conv_states,
+        int n_layers,
+        const ggml_tensor * commit_rows,
+        const ggml_tensor * accepted_prefixes,
+        const ggml_tensor * active_slot_ids,
+        int tree_scratch_base,
+        int tree_scratch_stride,
+        void * stream) {
+    return tree_commit_transaction_impl(
+        caches, n_caches, feature_source, feature_destination,
+        feature_destination_rows, replay_logs, states, conv_inputs, conv_states,
+        n_layers, commit_rows, accepted_prefixes, active_slot_ids,
+        tree_scratch_base, tree_scratch_stride,
+        static_cast<cudaStream_t>(stream));
 }
 
 // ---------------------------------------------------------------------------
@@ -845,7 +910,7 @@ extern "C" size_t ggml_backend_cuda_get_tree_commit_host_count(void) {
     return g_lanes_commit_count;
 }
 
-extern "C" bool ggml_backend_cuda_tree_commit_transaction_host(
+static bool tree_commit_transaction_host_impl(
         ggml_tensor * const * caches,
         int n_caches,
         const ggml_tensor * feature_source,
@@ -864,7 +929,8 @@ extern "C" bool ggml_backend_cuda_tree_commit_transaction_host(
         const int64_t * host_commit_rows,
         const int32_t * host_accepted,
         const int32_t * host_slots,
-        const int32_t * host_feature_rows) {
+        const int32_t * host_feature_rows,
+        cudaStream_t stream_override) {
     // ---- validation, before any launch (the checks of the *_impl VALIDATE
     // passes, on the host copies).
     if (!caches || n_caches <= 0 || n_caches > kLanesMaxCaches ||
@@ -1015,7 +1081,7 @@ extern "C" bool ggml_backend_cuda_tree_commit_transaction_host(
 
     // ---- commit. No recoverable error may escape after the first launch.
     ggml_cuda_set_device(device);
-    cudaStream_t stream = commit_stream(device);
+    cudaStream_t stream = stream_override ? stream_override : commit_stream(device);
     if (!stream) return false;
     constexpr int threads = 256;
     (void) cudaGetLastError();
@@ -1077,15 +1143,75 @@ extern "C" bool ggml_backend_cuda_tree_commit_transaction_host(
             common_tokens, n_seqs, common_state_slots);
     } else if (!gdn_replay_log_commit_many_impl(
             replay_logs, states, conv_inputs, conv_states, n_layers,
-            accepted_prefixes, active_slot_ids, commit_mode::COMMIT_PREVALIDATED)) {
+            accepted_prefixes, active_slot_ids, commit_mode::COMMIT_PREVALIDATED,
+            stream_override)) {
         GGML_ABORT("tree commit failed after recurrent mutation began");
     }
     if (cudaGetLastError() != cudaSuccess) {
         GGML_ABORT("tree commit launch failed after mutation began");
     }
-    if (!commit_sync(device)) {
+    if (!stream_override && !commit_sync(device)) {
         GGML_ABORT("tree commit failed during final synchronization");
     }
     ++g_lanes_commit_count;
     return true;
+}
+
+extern "C" bool ggml_backend_cuda_tree_commit_transaction_host(
+        ggml_tensor * const * caches,
+        int n_caches,
+        const ggml_tensor * feature_source,
+        ggml_tensor * feature_destination,
+        const ggml_tensor * feature_destination_rows,
+        const ggml_tensor * const * replay_logs,
+        ggml_tensor * const * states,
+        const ggml_tensor * const * conv_inputs,
+        ggml_tensor * const * conv_states,
+        int n_layers,
+        const ggml_tensor * commit_rows,
+        const ggml_tensor * accepted_prefixes,
+        const ggml_tensor * active_slot_ids,
+        int tree_scratch_base,
+        int tree_scratch_stride,
+        const int64_t * host_commit_rows,
+        const int32_t * host_accepted,
+        const int32_t * host_slots,
+        const int32_t * host_feature_rows) {
+    return tree_commit_transaction_host_impl(
+        caches, n_caches, feature_source, feature_destination,
+        feature_destination_rows, replay_logs, states, conv_inputs, conv_states,
+        n_layers, commit_rows, accepted_prefixes, active_slot_ids,
+        tree_scratch_base, tree_scratch_stride,
+        host_commit_rows, host_accepted, host_slots, host_feature_rows,
+        nullptr);
+}
+
+extern "C" bool ggml_backend_cuda_tree_commit_transaction_host_on_stream(
+        ggml_tensor * const * caches,
+        int n_caches,
+        const ggml_tensor * feature_source,
+        ggml_tensor * feature_destination,
+        const ggml_tensor * feature_destination_rows,
+        const ggml_tensor * const * replay_logs,
+        ggml_tensor * const * states,
+        const ggml_tensor * const * conv_inputs,
+        ggml_tensor * const * conv_states,
+        int n_layers,
+        const ggml_tensor * commit_rows,
+        const ggml_tensor * accepted_prefixes,
+        const ggml_tensor * active_slot_ids,
+        int tree_scratch_base,
+        int tree_scratch_stride,
+        const int64_t * host_commit_rows,
+        const int32_t * host_accepted,
+        const int32_t * host_slots,
+        const int32_t * host_feature_rows,
+        void * stream) {
+    return tree_commit_transaction_host_impl(
+        caches, n_caches, feature_source, feature_destination,
+        feature_destination_rows, replay_logs, states, conv_inputs, conv_states,
+        n_layers, commit_rows, accepted_prefixes, active_slot_ids,
+        tree_scratch_base, tree_scratch_stride,
+        host_commit_rows, host_accepted, host_slots, host_feature_rows,
+        static_cast<cudaStream_t>(stream));
 }

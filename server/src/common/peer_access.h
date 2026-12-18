@@ -35,6 +35,11 @@ bool cross_device_peer_memcpy_ok(int src_device, int dst_device);
 cudaStream_t luce_copy_stream(int device);
 bool luce_copy_stream_sync(int device);
 
+// Bidirectional GPU event fences between luce_copy_stream and compute streams
+// (0 host synchronization).
+bool luce_copy_stream_fence_onto(int src_device, void * consumer_stream);
+bool luce_fence_stream_onto_copy_stream(void * producer_stream, int producer_device, int copy_device);
+
 // Copy `bytes` from src_device memory to dst_device memory and wait for it.
 // Uses P2P when available and opted-in, otherwise falls back to host staging.
 // Without a stream the copy runs on luce_copy_stream(dst_device).

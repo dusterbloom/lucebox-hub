@@ -394,6 +394,26 @@ GGML_BACKEND_API bool ggml_backend_cuda_tree_commit_transaction(
         int tree_scratch_base,
         int tree_scratch_stride);
 
+// Stream-parameterized variant: when `stream` is non-null, launches all
+// kernels and validation D2H reads on `stream` without a host commit sync.
+GGML_BACKEND_API bool ggml_backend_cuda_tree_commit_transaction_on_stream(
+        struct ggml_tensor * const * caches,
+        int n_caches,
+        const struct ggml_tensor * feature_source,
+        struct ggml_tensor * feature_destination,
+        const struct ggml_tensor * feature_destination_rows,
+        const struct ggml_tensor * const * replay_logs,
+        struct ggml_tensor * const * states,
+        const struct ggml_tensor * const * conv_inputs,
+        struct ggml_tensor * const * conv_states,
+        int n_layers,
+        const struct ggml_tensor * commit_rows,
+        const struct ggml_tensor * accepted_prefixes,
+        const struct ggml_tensor * active_slot_ids,
+        int tree_scratch_base,
+        int tree_scratch_stride,
+        void * stream);
+
 // ggml_backend_cuda_tree_commit_transaction validated from the caller's host
 // copies of commit_rows, accepted_prefixes, active_slot_ids and
 // feature_destination_rows (the values it uploaded), with one launch per
@@ -419,6 +439,30 @@ GGML_BACKEND_API bool ggml_backend_cuda_tree_commit_transaction_host(
         const int32_t * host_accepted,
         const int32_t * host_slots,
         const int32_t * host_feature_rows);
+
+// Stream-parameterized host-validated variant: when `stream` is non-null,
+// launches all commit kernels on `stream` without a host commit sync.
+GGML_BACKEND_API bool ggml_backend_cuda_tree_commit_transaction_host_on_stream(
+        struct ggml_tensor * const * caches,
+        int n_caches,
+        const struct ggml_tensor * feature_source,
+        struct ggml_tensor * feature_destination,
+        const struct ggml_tensor * feature_destination_rows,
+        const struct ggml_tensor * const * replay_logs,
+        struct ggml_tensor * const * states,
+        const struct ggml_tensor * const * conv_inputs,
+        struct ggml_tensor * const * conv_states,
+        int n_layers,
+        const struct ggml_tensor * commit_rows,
+        const struct ggml_tensor * accepted_prefixes,
+        const struct ggml_tensor * active_slot_ids,
+        int tree_scratch_base,
+        int tree_scratch_stride,
+        const int64_t * host_commit_rows,
+        const int32_t * host_accepted,
+        const int32_t * host_slots,
+        const int32_t * host_feature_rows,
+        void * stream);
 GGML_BACKEND_API size_t ggml_backend_cuda_get_tree_commit_host_count(void);
 
 // Attach learned per-expert decode tables to a mixed-precision tensor. The

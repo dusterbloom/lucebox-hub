@@ -59,23 +59,44 @@ bool cross_device_peer_memcpy_ok(int src_device, int dst_device) {
 }
 
 namespace {
-// Destroys a thread's copy streams when the thread exits.
+// Destroys a thread's copy streams and fence events when the thread exits.
 struct ThreadCopyStreams {
     static constexpr int kMaxDevices = 16;
     cudaStream_t streams[kMaxDevices] = {};
+    cudaEvent_t events[kMaxDevices] = {};
     ~ThreadCopyStreams() {
         for (int device = 0; device < kMaxDevices; ++device) {
-            if (streams[device] && cudaSetDevice(device) == cudaSuccess) {
-                (void) cudaStreamDestroy(streams[device]);
+            if ((streams[device] || events[device]) && cudaSetDevice(device) == cudaSuccess) {
+                if (events[device]) (void) cudaEventDestroy(events[device]);
+                if (streams[device]) (void) cudaStreamDestroy(streams[device]);
             }
         }
     }
 };
+
+ThreadCopyStreams & thread_copy_state() {
+    thread_local ThreadCopyStreams local;
+    return local;
+}
+
+cudaEvent_t thread_fence_event(int device) {
+    if (device < 0 || device >= ThreadCopyStreams::kMaxDevices) return nullptr;
+    ThreadCopyStreams & local = thread_copy_state();
+    cudaEvent_t & ev = local.events[device];
+    if (!ev) {
+        if (cudaSetDevice(device) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ev = nullptr;
+        }
+    }
+    return ev;
+}
 }  // namespace
 
 cudaStream_t luce_copy_stream(int device) {
-    thread_local ThreadCopyStreams local;
     if (device < 0 || device >= ThreadCopyStreams::kMaxDevices) return nullptr;
+    ThreadCopyStreams & local = thread_copy_state();
     cudaStream_t & stream = local.streams[device];
     if (!stream) {
         if (cudaSetDevice(device) != cudaSuccess ||
@@ -90,6 +111,67 @@ bool luce_copy_stream_sync(int device) {
     cudaStream_t stream = luce_copy_stream(device);
     if (!stream || cudaSetDevice(device) != cudaSuccess) return false;
     return cudaStreamSynchronize(stream) == cudaSuccess;
+}
+
+bool luce_copy_stream_fence_onto(int src_device, void * consumer_stream) {
+    if (!consumer_stream || src_device < 0 || src_device >= ThreadCopyStreams::kMaxDevices) {
+        return false;
+    }
+    int prev = -1;
+    (void) cudaGetDevice(&prev);
+    cudaStream_t copy_stream = luce_copy_stream(src_device);
+    bool ok = false;
+    if (copy_stream) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) == cudaSuccess && cur != src_device) {
+            (void) cudaSetDevice(src_device);
+        }
+        cudaEvent_t ev = thread_fence_event(src_device);
+        if (ev && cudaEventRecord(ev, copy_stream) == cudaSuccess) {
+            if (prev >= 0 && prev != src_device) {
+                (void) cudaSetDevice(prev);
+            }
+            ok = cudaStreamWaitEvent(static_cast<cudaStream_t>(consumer_stream), ev, 0) == cudaSuccess;
+            if (!ok) (void) cudaGetLastError();
+            return ok;
+        }
+        (void) cudaGetLastError();
+    }
+    if (prev >= 0) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) == cudaSuccess && cur != prev) {
+            (void) cudaSetDevice(prev);
+        }
+    }
+    return false;
+}
+
+bool luce_fence_stream_onto_copy_stream(void * producer_stream, int producer_device, int copy_device) {
+    if (!producer_stream ||
+        producer_device < 0 || producer_device >= ThreadCopyStreams::kMaxDevices ||
+        copy_device < 0 || copy_device >= ThreadCopyStreams::kMaxDevices) {
+        return false;
+    }
+    int prev = -1;
+    (void) cudaGetDevice(&prev);
+    bool ok = false;
+    if (prev == producer_device || cudaSetDevice(producer_device) == cudaSuccess) {
+        cudaEvent_t ev = thread_fence_event(producer_device);
+        if (ev && cudaEventRecord(ev, static_cast<cudaStream_t>(producer_stream)) == cudaSuccess) {
+            cudaStream_t copy_stream = luce_copy_stream(copy_device);
+            if (copy_stream) {
+                ok = cudaStreamWaitEvent(copy_stream, ev, 0) == cudaSuccess;
+            }
+        }
+        if (!ok) (void) cudaGetLastError();
+    }
+    if (prev >= 0) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) == cudaSuccess && cur != prev) {
+            (void) cudaSetDevice(prev);
+        }
+    }
+    return ok;
 }
 
 bool copy_peer_async(void * dst, int dst_device,

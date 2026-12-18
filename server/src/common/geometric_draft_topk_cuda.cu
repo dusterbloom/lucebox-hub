@@ -264,16 +264,19 @@ struct Scratch {
     size_t    part_cap  = 0;       // partial-list elements (n_positions*split*kMaxK)
     size_t    sel_lanes_cap = 0;   // selector last_tokens capacity
     size_t    sel_out_cap   = 0;   // selector out_tokens capacity
-    float *   d_lp      = nullptr;
-    int32_t * d_ids     = nullptr;
-    float *   d_pmax    = nullptr; // [n_positions*split]
-    float *   d_psum    = nullptr; // [n_positions*split]
-    float *   d_pv      = nullptr; // [n_positions*split*kMaxK]
-    int32_t * d_pi      = nullptr; // [n_positions*split*kMaxK]
-    int32_t * d_last_tokens = nullptr;
-    int32_t * d_out_tokens  = nullptr;
-    int32_t * h_pinned_last = nullptr;
-    int32_t * h_pinned_out  = nullptr;
+    float *      d_lp           = nullptr;
+    int32_t *    d_ids          = nullptr;
+    float *      d_pmax         = nullptr; // [n_positions*split]
+    float *      d_psum         = nullptr; // [n_positions*split]
+    float *      d_pv           = nullptr; // [n_positions*split*kMaxK]
+    int32_t *    d_pi           = nullptr; // [n_positions*split*kMaxK]
+    float *      h_lp           = nullptr; // pinned host [n_positions*K]
+    int32_t *    h_ids          = nullptr; // pinned host [n_positions*K]
+    int32_t *    d_last_tokens  = nullptr;
+    int32_t *    d_out_tokens   = nullptr;
+    int32_t *    h_pinned_last  = nullptr;
+    int32_t *    h_pinned_out   = nullptr;
+    cudaStream_t own_stream     = nullptr;
 
     Scratch() = default;
     Scratch(const Scratch &) = delete;
@@ -297,6 +300,10 @@ struct Scratch {
         d_pv = nullptr;
         if (d_pi) (void)cudaFree(d_pi);
         d_pi = nullptr;
+        if (h_lp) (void)cudaFreeHost(h_lp);
+        h_lp = nullptr;
+        if (h_ids) (void)cudaFreeHost(h_ids);
+        h_ids = nullptr;
         if (d_last_tokens) (void)cudaFree(d_last_tokens);
         d_last_tokens = nullptr;
         if (d_out_tokens) (void)cudaFree(d_out_tokens);
@@ -305,6 +312,8 @@ struct Scratch {
         h_pinned_last = nullptr;
         if (h_pinned_out) (void)cudaFreeHost(h_pinned_out);
         h_pinned_out = nullptr;
+        if (own_stream) (void)cudaStreamDestroy(own_stream);
+        own_stream = nullptr;
         if (previous >= 0 && previous != device) (void)cudaSetDevice(previous);
         device = -1;
         cap = 0;
@@ -324,18 +333,31 @@ bool ensure_scratch(int device, size_t n, size_t n_parts) {
         return true;
     scratch.reset();
     scratch.device = device; // Also owns partial allocations on failure.
-    if (cudaMalloc(&scratch.d_lp,   n            * sizeof(float))   != cudaSuccess) goto fail;
-    if (cudaMalloc(&scratch.d_ids,  n            * sizeof(int32_t)) != cudaSuccess) goto fail;
-    if (cudaMalloc(&scratch.d_pmax, n_parts      * sizeof(float))   != cudaSuccess) goto fail;
-    if (cudaMalloc(&scratch.d_psum, n_parts      * sizeof(float))   != cudaSuccess) goto fail;
-    if (cudaMalloc(&scratch.d_pv,   n_part_lists * sizeof(float))   != cudaSuccess) goto fail;
-    if (cudaMalloc(&scratch.d_pi,   n_part_lists * sizeof(int32_t)) != cudaSuccess) goto fail;
+    if (cudaMalloc(&scratch.d_lp,     n            * sizeof(float))   != cudaSuccess) goto fail;
+    if (cudaMalloc(&scratch.d_ids,    n            * sizeof(int32_t)) != cudaSuccess) goto fail;
+    if (cudaMalloc(&scratch.d_pmax,   n_parts      * sizeof(float))   != cudaSuccess) goto fail;
+    if (cudaMalloc(&scratch.d_psum,   n_parts      * sizeof(float))   != cudaSuccess) goto fail;
+    if (cudaMalloc(&scratch.d_pv,     n_part_lists * sizeof(float))   != cudaSuccess) goto fail;
+    if (cudaMalloc(&scratch.d_pi,     n_part_lists * sizeof(int32_t)) != cudaSuccess) goto fail;
+    if (cudaMallocHost(&scratch.h_lp,  n           * sizeof(float))   != cudaSuccess) goto fail;
+    if (cudaMallocHost(&scratch.h_ids, n           * sizeof(int32_t)) != cudaSuccess) goto fail;
     scratch.cap      = n;
     scratch.part_cap = n_part_lists;
     return true;
 fail:
     scratch.reset();
     return false;
+}
+
+cudaStream_t resolve_stream(void * stream) {
+    if (stream) return static_cast<cudaStream_t>(stream);
+    if (!scratch.own_stream) {
+        if (cudaStreamCreate(&scratch.own_stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            scratch.own_stream = nullptr;
+        }
+    }
+    return scratch.own_stream;
 }
 
 bool ensure_selector_scratch(int device, size_t n_lanes, size_t n_out) {
@@ -575,54 +597,48 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
     const int dev = attr.device;
     if (dev != prev) (void)cudaSetDevice(dev);
 
-    cudaStream_t cu_stream = stream ? static_cast<cudaStream_t>(stream) : nullptr;
     static const bool kProfile = std::getenv("LUCE_TOPK_PROFILE") != nullptr;
     bool ok = false;
     const int    split   = pick_split(vocab, n_positions);
     const size_t n       = (size_t)n_positions * K;
     const size_t n_parts = (size_t)n_positions * split;
     if (ensure_scratch(dev, n, n_parts)) {
-        const float inv_t = 1.0f / fmaxf(1e-3f, temperature);
-        cudaEvent_t e_k0, e_k1, e_c1;
-        if (kProfile) {
-            (void)cudaEventCreate(&e_k0);
-            (void)cudaEventCreate(&e_k1);
-            (void)cudaEventCreate(&e_c1);
-            (void)cudaEventRecord(e_k0, cu_stream);
-        }
-
-        const bool launched = launch_topk_kernels(
-            static_cast<const float *>(d_logits),
-            n_positions, vocab, K, inv_t, split, cu_stream);
-
-        if (kProfile) (void)cudaEventRecord(e_k1, cu_stream);
-        if (launched && cudaGetLastError() == cudaSuccess) {
-            if (cu_stream) {
-                const cudaError_t e1 = cudaMemcpyAsync(
-                    out_log_probs, scratch.d_lp, n * sizeof(float),
-                    cudaMemcpyDeviceToHost, cu_stream);
-                const cudaError_t e2 = cudaMemcpyAsync(
-                    out_token_ids, scratch.d_ids, n * sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, cu_stream);
-                ok = (e1 == cudaSuccess && e2 == cudaSuccess &&
-                      cudaStreamSynchronize(cu_stream) == cudaSuccess);
-            } else if (cudaDeviceSynchronize() == cudaSuccess) {
-                const cudaError_t e1 = cudaMemcpy(out_log_probs, scratch.d_lp,
-                                                  n * sizeof(float), cudaMemcpyDeviceToHost);
-                const cudaError_t e2 = cudaMemcpy(out_token_ids, scratch.d_ids,
-                                                  n * sizeof(int32_t), cudaMemcpyDeviceToHost);
-                ok = (e1 == cudaSuccess && e2 == cudaSuccess);
+        cudaStream_t cu_stream = resolve_stream(stream);
+        if (cu_stream) {
+            const float inv_t = 1.0f / fmaxf(1e-3f, temperature);
+            cudaEvent_t e_k0, e_k1, e_c1;
+            if (kProfile) {
+                (void)cudaEventCreate(&e_k0);
+                (void)cudaEventCreate(&e_k1);
+                (void)cudaEventCreate(&e_c1);
+                (void)cudaEventRecord(e_k0, cu_stream);
             }
-        }
-        if (kProfile) {
-            (void)cudaEventRecord(e_c1, cu_stream);
-            (void)cudaEventSynchronize(e_c1);
-            float k_ms = 0, c_ms = 0;
-            (void)cudaEventElapsedTime(&k_ms, e_k0, e_k1);
-            (void)cudaEventElapsedTime(&c_ms, e_k1, e_c1);
-            std::fprintf(stderr, "[topk] kernels=%.3f ms  sync+copy=%.3f ms (n_pos=%d vocab=%d split=%d)\n",
-                         k_ms, c_ms, n_positions, vocab, split);
-            (void)cudaEventDestroy(e_k0); (void)cudaEventDestroy(e_k1); (void)cudaEventDestroy(e_c1);
+
+            const bool launched = launch_topk_kernels(
+                static_cast<const float *>(d_logits),
+                n_positions, vocab, K, inv_t, split, cu_stream);
+
+            if (kProfile) (void)cudaEventRecord(e_k1, cu_stream);
+            if (launched && cudaGetLastError() == cudaSuccess &&
+                cudaMemcpyAsync(scratch.h_lp, scratch.d_lp, n * sizeof(float),
+                                cudaMemcpyDeviceToHost, cu_stream) == cudaSuccess &&
+                cudaMemcpyAsync(scratch.h_ids, scratch.d_ids, n * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, cu_stream) == cudaSuccess &&
+                cudaStreamSynchronize(cu_stream) == cudaSuccess) {
+                std::memcpy(out_log_probs, scratch.h_lp, n * sizeof(float));
+                std::memcpy(out_token_ids, scratch.h_ids, n * sizeof(int32_t));
+                ok = true;
+            }
+            if (kProfile) {
+                (void)cudaEventRecord(e_c1, cu_stream);
+                (void)cudaEventSynchronize(e_c1);
+                float k_ms = 0, c_ms = 0;
+                (void)cudaEventElapsedTime(&k_ms, e_k0, e_k1);
+                (void)cudaEventElapsedTime(&c_ms, e_k1, e_c1);
+                std::fprintf(stderr, "[topk] kernels=%.3f ms  sync+copy=%.3f ms (n_pos=%d vocab=%d split=%d)\n",
+                             k_ms, c_ms, n_positions, vocab, split);
+                (void)cudaEventDestroy(e_k0); (void)cudaEventDestroy(e_k1); (void)cudaEventDestroy(e_c1);
+            }
         }
     }
     if (!ok) (void)cudaGetLastError();
@@ -696,10 +712,11 @@ bool geometric_select_dflash2_chains_cuda(
     const size_t total_out = static_cast<size_t>(total_out64);
     bool ok = false;
     bool stream_queued = false;
-    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    cudaStream_t cu_stream = nullptr;
 
     if (ensure_scratch(dev, n_topk, n_parts) &&
-        ensure_selector_scratch(dev, (size_t)n_lanes, total_out)) {
+        ensure_selector_scratch(dev, (size_t)n_lanes, total_out) &&
+        (cu_stream = resolve_stream(stream)) != nullptr) {
         std::memcpy(scratch.h_pinned_last, last_tokens,
                     (size_t)n_lanes * sizeof(int32_t));
         const cudaError_t e_h2d = cudaMemcpyAsync(

@@ -5,7 +5,7 @@
 // runtime through this header, while HIP builds map the existing cuda* runtime
 // spellings to hip*.
 
-#if defined(LUCE_BACKEND_HIP) || defined(GGML_USE_HIP)
+#if defined(LUCE_BACKEND_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(GGML_USE_HIP)
 
 #include <hip/hip_runtime.h>
 
@@ -53,6 +53,9 @@
 #define cudaEventQuery hipEventQuery
 #define cudaEventRecord hipEventRecord
 #define cudaEventSynchronize hipEventSynchronize
+#ifndef cudaStreamWaitEvent
+#define cudaStreamWaitEvent hipStreamWaitEvent
+#endif
 #define cudaFreeAsync hipFreeAsync
 #define cudaGetDevice hipGetDevice
 #define cudaGetDeviceProperties hipGetDeviceProperties
@@ -62,6 +65,12 @@
 #define cudaHostRegister hipHostRegister
 #define cudaHostUnregister hipHostUnregister
 #define cudaHostRegisterDefault hipHostRegisterDefault
+#ifndef cudaHostRegisterMapped
+#define cudaHostRegisterMapped hipHostRegisterMapped
+#endif
+#ifndef cudaHostRegisterPortable
+#define cudaHostRegisterPortable hipHostRegisterPortable
+#endif
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyDefault hipMemcpyDefault
 #define cudaMemsetAsync hipMemsetAsync

@@ -2,6 +2,12 @@
 #include "ggml-cuda.h"
 #include "ggml.h"
 
+#if defined(GGML_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(LUCE_BACKEND_HIP)
+#include <hip/hip_runtime.h>
+#else
+#include <cuda_runtime.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -1100,11 +1106,72 @@ bool test_tree_commit_host_matches_parent(ggml_backend_t backend, int cache_ne0)
         host_rows.data(), bad_accepted.data(), host_slots.data(), host_feature.data());
     const bool untouched = snapshot() == before;
 
+    bool stream_ok = false;
+    bool stream_counted = false;
+    bool stream_same = false;
+    bool stream_refused = false;
+    bool stream_untouched = false;
+#if defined(GGML_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(LUCE_BACKEND_HIP)
+    hipStream_t explicit_stream = nullptr;
+    if (hipStreamCreateWithFlags(&explicit_stream, hipStreamNonBlocking) == hipSuccess && explicit_stream) {
+        restore(before);
+        const size_t sc_before = ggml_backend_cuda_get_tree_commit_host_count();
+        stream_ok = ggml_backend_cuda_tree_commit_transaction_host_on_stream(
+            caches, n_caches, feature_source, feature_destination, feature_rows,
+            const_logs, states, const_conv_inputs, conv_states, layers,
+            commit_rows, accepted, active_slots, scratch_base, scratch_stride,
+            host_rows.data(), host_accepted.data(), host_slots.data(), host_feature.data(),
+            explicit_stream);
+        stream_ok = stream_ok && (hipStreamSynchronize(explicit_stream) == hipSuccess);
+        stream_counted = ggml_backend_cuda_get_tree_commit_host_count() == sc_before + 1;
+        stream_same = (snapshot() == parent);
+
+        restore(before);
+        stream_refused = !ggml_backend_cuda_tree_commit_transaction_host_on_stream(
+            caches, n_caches, feature_source, feature_destination, feature_rows,
+            const_logs, states, const_conv_inputs, conv_states, layers,
+            commit_rows, accepted, active_slots, scratch_base, scratch_stride,
+            host_rows.data(), bad_accepted.data(), host_slots.data(), host_feature.data(),
+            explicit_stream);
+        stream_untouched = (hipStreamSynchronize(explicit_stream) == hipSuccess) &&
+            (snapshot() == before);
+        (void)hipStreamDestroy(explicit_stream);
+    }
+#else
+    cudaStream_t explicit_stream = nullptr;
+    if (cudaStreamCreateWithFlags(&explicit_stream, cudaStreamNonBlocking) == cudaSuccess && explicit_stream) {
+        restore(before);
+        const size_t sc_before = ggml_backend_cuda_get_tree_commit_host_count();
+        stream_ok = ggml_backend_cuda_tree_commit_transaction_host_on_stream(
+            caches, n_caches, feature_source, feature_destination, feature_rows,
+            const_logs, states, const_conv_inputs, conv_states, layers,
+            commit_rows, accepted, active_slots, scratch_base, scratch_stride,
+            host_rows.data(), host_accepted.data(), host_slots.data(), host_feature.data(),
+            explicit_stream);
+        stream_ok = stream_ok && (cudaStreamSynchronize(explicit_stream) == cudaSuccess);
+        stream_counted = ggml_backend_cuda_get_tree_commit_host_count() == sc_before + 1;
+        stream_same = (snapshot() == parent);
+
+        restore(before);
+        stream_refused = !ggml_backend_cuda_tree_commit_transaction_host_on_stream(
+            caches, n_caches, feature_source, feature_destination, feature_rows,
+            const_logs, states, const_conv_inputs, conv_states, layers,
+            commit_rows, accepted, active_slots, scratch_base, scratch_stride,
+            host_rows.data(), bad_accepted.data(), host_slots.data(), host_feature.data(),
+            explicit_stream);
+        stream_untouched = (cudaStreamSynchronize(explicit_stream) == cudaSuccess) &&
+            (snapshot() == before);
+        (void)cudaStreamDestroy(explicit_stream);
+    }
+#endif
+
     const bool ok = parent_ok && host_ok && host_counted && changed &&
-        host == parent && refused && untouched;
-    std::printf("gdn tree commit host == parent (row %3d B): %s (parent %d host %d counted %d changed %d same %d refused %d untouched %d)\n",
+        host == parent && refused && untouched &&
+        stream_ok && stream_counted && stream_same && stream_refused && stream_untouched;
+    std::printf("gdn tree commit host == parent (row %3d B): %s (parent %d host %d counted %d changed %d same %d refused %d untouched %d stream %d/%d/%d/%d/%d)\n",
                 cache_ne0*4, ok ? "PASS" : "FAIL", parent_ok, host_ok, host_counted, changed,
-                host == parent, refused, untouched);
+                host == parent, refused, untouched,
+                stream_ok, stream_counted, stream_same, stream_refused, stream_untouched);
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     return ok;

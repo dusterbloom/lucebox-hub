@@ -317,8 +317,8 @@ public:
     void reset() {
 #ifdef KVFLASH_HAS_ASYNC_DMA
         sync_page_stream_();
-        for (auto & st : chunks_) free_host_buffer_(st);
 #endif
+        for (auto & st : chunks_) free_host_buffer_(st, /*recycle=*/true);
         chunks_.clear();
         free_blocks_.clear();
         pending_free_.clear();
@@ -1492,8 +1492,17 @@ private:
         return !v.empty() && page_out_(v[0], /*lazy_zero=*/true) && !free_blocks_.empty();
     }
 
+    std::shared_ptr<KvFlashHostChunk> acquire_host_buffer_() {
+        auto & freelist = pinned_host_ ? free_pinned_slabs_ : free_heap_slabs_;
+        while (!freelist.empty()) {
+            auto buf = std::move(freelist.back());
+            freelist.pop_back();
+            if (buf && buf->size == chunk_bytes_) return buf;
+        }
+        return KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_);
+    }
     bool alloc_host_buffer_(ChunkState & st) {
-        auto buf = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_);
+        auto buf = acquire_host_buffer_();
         if (!buf) return false;
         st.host = std::move(buf);
         return true;
@@ -1505,7 +1514,7 @@ private:
             return true;
         }
         if (st.host.use_count() > 1) {
-            auto fresh = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_);
+            auto fresh = acquire_host_buffer_();
             if (!fresh) return false;
             if (copy_existing && fresh->data && st.host->data) {
                 std::memcpy(fresh->data, st.host->data, chunk_bytes_);
@@ -1514,7 +1523,13 @@ private:
         }
         return true;
     }
-    void free_host_buffer_(ChunkState & st) {
+    void free_host_buffer_(ChunkState & st, bool recycle = false) {
+        if (!st.host) return;
+        if (recycle && st.host.use_count() == 1 && st.host->size == chunk_bytes_) {
+            auto & freelist = st.host->pinned ? free_pinned_slabs_ : free_heap_slabs_;
+            freelist.push_back(std::move(st.host));
+            return;
+        }
         st.host.reset();
     }
 
@@ -1678,7 +1693,7 @@ private:
 
     // Free one chunk's host backing store.
     void release_host_(ChunkState & st) {
-        free_host_buffer_(st);
+        free_host_buffer_(st, /*recycle=*/true);
         st.on_host = false;
     }
 
@@ -1738,8 +1753,12 @@ private:
         page_work_queued_ = false;
         // Free pinned host buffers unconditionally: page_out() may have
         // allocated them even when stream creation failed (default-stream path).
-        for (auto & st : chunks_) free_host_buffer_(st);
+        for (auto & st : chunks_) free_host_buffer_(st, /*recycle=*/false);
+#else
+        for (auto & st : chunks_) free_host_buffer_(st, /*recycle=*/false);
 #endif
+        free_pinned_slabs_.clear();
+        free_heap_slabs_.clear();
         has_pending_page_in_ = false;
     }
 
@@ -1788,6 +1807,8 @@ private:
 #endif
     bool has_pending_page_in_ = false;
     bool pinned_host_ = true;
+    std::vector<std::shared_ptr<KvFlashHostChunk>> free_pinned_slabs_;
+    std::vector<std::shared_ptr<KvFlashHostChunk>> free_heap_slabs_;
 };
 
 // ── Shared backend helpers ─────────────────────────────────────────────

@@ -21,6 +21,12 @@
 #include "../../src/common/ddtree.h"
 
 #include <cuda_runtime.h>
+#if (defined(__HIP_PLATFORM_AMD__) || defined(GGML_USE_HIP) || defined(LUCE_BACKEND_HIP)) && !defined(cudaStreamCreateWithFlags)
+#define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#endif
+#if (defined(__HIP_PLATFORM_AMD__) || defined(GGML_USE_HIP) || defined(LUCE_BACKEND_HIP)) && !defined(cudaStreamNonBlocking)
+#define cudaStreamNonBlocking hipStreamNonBlocking
+#endif
 
 #include <atomic>
 #include <climits>
@@ -53,7 +59,7 @@ struct Case {
     float temp;
 };
 
-bool run_case(const Case & c, unsigned seed) {
+bool run_case(const Case & c, unsigned seed, void * stream = nullptr) {
     const size_t n_logits = (size_t)c.n * c.vocab;
     const size_t n_out    = (size_t)c.n * c.K;
 
@@ -75,13 +81,23 @@ bool run_case(const Case & c, unsigned seed) {
         printf("  cudaMalloc failed: %s\n", cudaGetErrorString(err));
         return false;
     }
-    cudaMemcpy(d_logits, h_logits.data(), n_logits * sizeof(float),
-               cudaMemcpyHostToDevice);
+    if (stream) {
+        err = cudaMemcpyAsync(d_logits, h_logits.data(), n_logits * sizeof(float),
+                              cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
+    } else {
+        err = cudaMemcpy(d_logits, h_logits.data(), n_logits * sizeof(float),
+                         cudaMemcpyHostToDevice);
+    }
+    if (err != cudaSuccess) {
+        printf("  cudaMemcpy failed: %s\n", cudaGetErrorString(err));
+        cudaFree(d_logits);
+        return false;
+    }
 
     std::vector<float>   gpu_lp(n_out);
     std::vector<int32_t> gpu_ids(n_out);
     bool ok = geometric_extract_draft_topk_cuda(d_logits, c.n, c.vocab, c.K,
-                                      gpu_lp.data(), gpu_ids.data(), c.temp);
+                                      gpu_lp.data(), gpu_ids.data(), c.temp, stream);
     cudaFree(d_logits);
 
     if (!ok) {
@@ -537,4 +553,31 @@ TEST_CASE(DraftTopkCudaFixture, dflash2_chain_selector_rejects_invalid_inputs_an
     CHECK(run_dflash2_selector_case(
         1, 4, 64, 64, 16, 4,
         DFlash2CodebookDtype::F32, DFlash2CodebookDtype::F32, 12345u));
+}
+
+TEST_CASE(DraftTopkCudaFixture, draft_topk_cuda_explicit_nonblocking_stream) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) {
+        printf("SKIP: no CUDA device available\n");
+        return;
+    }
+
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+    REQUIRE(stream != nullptr);
+
+    const Case cases[] = {
+        {15, 151936, 8,  1.0f},
+        {7,  4096,   8,  0.7f},
+        {3,  257,    16, 1.0f},
+        {1,  151936, 1,  2.0f},
+    };
+    int failures = 0;
+    int idx = 0;
+    for (const Case & c : cases) {
+        if (!run_case(c, /*seed=*/5678u + idx, stream)) failures++;
+        idx++;
+    }
+    CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+    REQUIRE(failures == 0);
 }
