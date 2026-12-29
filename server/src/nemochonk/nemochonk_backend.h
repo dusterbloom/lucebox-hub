@@ -58,6 +58,7 @@ public:
     bool init();
 
     void print_ready_banner() const override;
+    KvFlashStatus kvflash_status() const override;
     int prefill_chunk_size() const override { return chunk_; }
     int context_limit() const override { return cache_.max_ctx; }
     size_t snapshot_bytes_estimate(int tokens) const override;
@@ -130,6 +131,8 @@ private:
     NemoChonkWeights       w_;
     NemochonkCache         cache_;
     int                    chunk_          = 512;
+    int                    kvflash_pool_tokens_ = 0;
+    std::shared_ptr<KvFlashHostBudget> kvflash_host_budget_;
     bool                   parked_         = false;
     int32_t                last_tok_       = -1;
 
